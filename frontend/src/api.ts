@@ -1,8 +1,25 @@
 export type Page = "setup" | "studio" | "voices" | "dictionary" | "history" | "settings"
-export type Prefs = { language: "fa" | "en"; theme: "system" | "dark" | "light"; device: string }
+export type ModelId = "chatterbox" | "omnivoice" | "omnivoice-onnx-int4" | "omnivoice-onnx-int8" | "omnivoice-onnx-fp16"
+  | `omnivoice-mlx-${"int4" | "int8" | "bf16" | "fp32"}`
+export type OmniOptions = { num_step: number; speed: number; guidance_scale: number; seed: number | null }
+export type Prefs = { language: "fa" | "en"; theme: "system" | "dark" | "light"; device: string; model_id?: ModelId | null }
 export type Options = { exaggeration: number; temperature: number; cfg_weight: number; repetition_penalty: number; seed: number | null }
-export type Voice = { id: string; name: string; description: string; duration: number }
-export type Entry = { id: string; text: string; created: string; duration: number; elapsed: number; voice_id: string | null; voice: string | null; model: string; device: string; options: Options }
+export type Voice = { id: string; name: string; description: string; duration: number; reference_text?: string }
+export type Entry = { id: string; text: string; created: string; duration: number; elapsed: number; voice_id: string | null; voice: string | null; model: string; model_id?: string; device: string; options: Options | OmniOptions }
+export type SpeechModel = {
+  id: ModelId; name: string; version: string; directory: string; ready: boolean; supported: boolean; usable: boolean; installed: boolean
+  speech_tags?: string[]
+  runtime?: "onnx" | "torch" | "mlx"
+  variant?: string
+  memory_bytes?: number
+  benchmark?: { elapsed: number; duration: number; peak_rss_bytes?: number; peak_gpu_bytes?: number }
+  source_url?: string
+  processing_device?: string
+  files: { name: string; url: string }[]
+  download_bytes: number; required_bytes: number; free_bytes: number
+  download_progress?: { saved: number; total: number }
+  job: { state: string; error?: string; file?: string; phase?: string; speed?: number }
+}
 export type Status = {
   token: string; platform: string; python: string; data: string; version: string
   startup_page: "setup" | "studio" | null
@@ -12,14 +29,13 @@ export type Status = {
   }
   active_device: string | null; preferences: Prefs
   runtime: { state: string; devices: string[]; error?: string }
-  model: {
-    version: string; directory: string; ready: boolean; missing: string[]
-    files: { name: string; url: string }[]
-    download_bytes: number; required_bytes: number; free_bytes: number
-    download_progress?: { saved: number; total: number }
-    job: { state: string; error?: string; file?: string; phase?: string; speed?: number }
+  models: SpeechModel[]
+  active_model: ModelId | null
+  recommended_model: ModelId | null
+  hardware: { system: string; architecture: string; logical_cpus: number | null; memory_bytes: number | null
+    memory_pressure?: "normal" | "warning" | "critical" | null
   }
-  generation: { state: string; id?: string; checked?: boolean; item?: Entry; started?: number; device?: string; error?: string }
+  generation: { state: string; id?: string; checked?: boolean; testing?: boolean; item?: Entry; started?: number; device?: string; error?: string; model_id?: ModelId }
 }
 
 let token = ""

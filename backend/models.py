@@ -26,25 +26,26 @@ ARTIFACTS = {
 
 MANUAL_ARTIFACTS = set(ARTIFACTS) - {"persian_tts_engine.py", "grapheme_mtl_merged_expanded_v1.json"}
 
-def artifact_url(name):
-    repo, revision, _, _ = ARTIFACTS[name]
-    return f"https://huggingface.co/{repo}/resolve/{revision}/{name}"
-
-
 class Cancelled(Exception):
     pass
 
 
 class Provisioner:
-    def __init__(self, path):
+    name = "Chatterbox Persian Expressive"
+    version = "2.5"
+    required_bytes = 3_500_000_000
+
+    def __init__(self, path, *, artifacts=None, manual_artifacts=None, manifest_name=".download-manifest.json"):
         self.path = path
+        self.artifacts = ARTIFACTS if artifacts is None else artifacts
+        self.manual_artifacts = MANUAL_ARTIFACTS if manual_artifacts is None else manual_artifacts
         path.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.cancel = threading.Event()
         self.job = {"state": "idle"}
         self.worker = None
         self.valid = {}
-        self.manifest = path / ".download-manifest.json"
+        self.manifest = path / manifest_name
         try:
             self.sizes = json.loads(self.manifest.read_text(encoding="utf-8"))
             if not isinstance(self.sizes, dict):
@@ -55,7 +56,7 @@ class Provisioner:
     def status(self):
         missing = []
         saved = total = 0
-        for name, (_, _, estimate, _) in ARTIFACTS.items():
+        for name, (_, _, estimate, _) in self.artifacts.items():
             complete = self.verified(name)
             if not complete:
                 missing.append(name)
@@ -69,14 +70,49 @@ class Provisioner:
             saved += min(size, expected)
             total += expected
         return {
-            "name": "Chatterbox Persian Expressive", "version": "2.5",
+            "name": self.name, "version": self.version,
             "directory": str(self.path), "ready": not missing, "missing": missing,
-            "files": [{"name": n, "url": artifact_url(n)} for n in ARTIFACTS if n in MANUAL_ARTIFACTS],
-            "download_bytes": sum(item[2] for item in ARTIFACTS.values()),
+            "installed": any(path.exists() or path.is_symlink() for path in self.owned_paths()),
+            "files": [{"name": n, "url": self.artifact_url(n)} for n in self.artifacts if n in self.manual_artifacts],
+            "download_bytes": sum(item[2] for item in self.artifacts.values()),
             "download_progress": {"saved": saved, "total": total},
-            "required_bytes": 3_500_000_000,
+            "required_bytes": self.required_bytes,
             "free_bytes": shutil.disk_usage(self.path).free, "job": dict(self.job),
         }
+
+    def owned_paths(self):
+        for name in self.artifacts:
+            yield from self.artifact_paths(name)
+        cache = self.path / "__pycache__"
+        if not cache.is_symlink():
+            for name in self.artifacts:
+                if name.endswith(".py"):
+                    yield from cache.glob(f"{Path(name).stem}.*.pyc")
+        yield self.manifest
+        yield self.manifest.with_suffix(".tmp")
+
+    def artifact_paths(self, name):
+        yield self.path / name
+        yield self.path / f"{name}.part"
+        path = self.path / name
+        yield path.with_name(f".{path.name}.import")
+        yield from self.path.glob(f"{name}.rejected-????????")
+
+    def remove(self):
+        with self.lock:
+            if self.worker and self.worker.is_alive():
+                raise RuntimeError("Wait for model provisioning to finish.")
+            if any(path.is_symlink() for path in (self.path, self.path.parent)):
+                raise OSError("Model directory is a symbolic link.")
+            self.sizes.clear()
+            self.job = {"state": "idle"}
+            for path in self.owned_paths():
+                self.valid.pop(path.name, None)
+                path.unlink(missing_ok=True)
+
+    def artifact_url(self, name):
+        source, revision, _, _ = self.artifacts[name]
+        return f"https://huggingface.co/{source}/resolve/{revision}/{name}" if revision else source
 
     def verified(self, name):
         path = self.path / name
@@ -89,7 +125,7 @@ class Provisioner:
             return False
 
     def _verify_contents(self, path, name):
-        _, _, estimate, checksum = ARTIFACTS[name]
+        _, _, estimate, checksum = self.artifacts[name]
         if not path.is_file() or path.stat().st_size < estimate * 0.8:
             return False
         with path.open("rb") as file:
@@ -101,7 +137,9 @@ class Provisioner:
             return digest.hexdigest() == checksum
 
     def validate(self):
-        for name in ARTIFACTS:
+        for name in self.artifacts:
+            if self.verified(name):
+                continue
             path = self.path / name
             if self._verify_contents(path, name):
                 stat = path.stat()
@@ -122,12 +160,12 @@ class Provisioner:
         try:
             self.validate()
             if action == "install":
-                for name in ARTIFACTS:
+                for name in self.artifacts:
                     if self.verified(name):
                         continue
                     if self.cancel.is_set():
                         raise Cancelled
-                    if source and name in MANUAL_ARTIFACTS:
+                    if source and name in self.manual_artifacts:
                         self._import(source, name)
                     else:
                         self._download(name)
@@ -136,11 +174,15 @@ class Provisioner:
                 missing = self.status()["missing"]
                 if missing:
                     raise RuntimeError("Model validation failed: " + ", ".join(missing))
+            self.prepare_files()
             self.job = {"state": "done"}
         except Cancelled:
             self.job = {"state": "cancelled"}
         except Exception as error:
             self.job = {"state": "error", "error": str(error)}
+
+    def prepare_files(self):
+        """Prepare installed artifacts before reporting job completion."""
 
     def _import(self, source, name):
         incoming = source / name
@@ -148,7 +190,8 @@ class Provisioner:
             raise ValueError(f"Missing, incomplete, or incompatible file: {name}")
         if incoming.resolve() == (self.path / name).resolve():
             return
-        partial = self.path / f".{name}.import"
+        target = self.path / name
+        partial = target.with_name(f".{target.name}.import")
         try:
             with incoming.open("rb") as reader, partial.open("wb") as writer:
                 while chunk := reader.read(1024 * 1024):
@@ -162,13 +205,13 @@ class Provisioner:
             partial.unlink(missing_ok=True)
 
     def _known_size(self, name):
-        size = self.sizes.get(artifact_url(name))
+        size = self.sizes.get(self.artifact_url(name))
         return size if type(size) is int and size > 0 else None
 
     def _record_size(self, name, size):
         if size == self._known_size(name):
             return
-        self.sizes[artifact_url(name)] = size
+        self.sizes[self.artifact_url(name)] = size
         temporary = self.manifest.with_suffix(".tmp")
         temporary.write_text(json.dumps(self.sizes), encoding="utf-8")
         temporary.replace(self.manifest)
@@ -184,7 +227,7 @@ class Provisioner:
         headers = {"Accept-Encoding": "identity"}
         if offset:
             headers["Range"] = f"bytes={offset}-"
-        with urlopen(Request(artifact_url(name), headers=headers), timeout=12) as response:
+        with urlopen(Request(self.artifact_url(name), headers=headers), timeout=12) as response:
             if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                 raise ValueError(f"Unexpected content encoding for {name}")
             if response.status == 206:

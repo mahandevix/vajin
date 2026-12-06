@@ -50,13 +50,13 @@ jobs:
       - run: python -m pip_audit -r backend/requirements.txt
       - run: python -m unittest discover -s tests -v
       - run: python scripts/launcher.py smoke
-      - run: python scripts/package.py Vajin-v0.1.4.zip > SHA256SUMS.txt
+      - run: python scripts/package.py Vajin-v0.3.0.zip > SHA256SUMS.txt
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: vajin-${{ matrix.name }}
           path: |
-            Vajin-v0.1.4.zip
+            Vajin-v0.3.0.zip
             SHA256SUMS.txt
   windows-release:
     if: ${{ inputs.windows_release }}

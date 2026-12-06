@@ -21,10 +21,9 @@ export const BookIcon = solar(<g stroke="currentColor" strokeLinecap="round" str
   <path d="M12 6v14M6 9c1.2-.1 2.3.2 3.5.8M14.5 9.8c1.2-.6 2.3-.9 3.5-.8" data-solar-secondary="" />
 </g>)
 
-export const CheckIcon = solar(<>
-  <circle cx="12" cy="12" r="10" strokeLinecap="round" stroke="currentColor" data-solar-secondary="" />
-  <path d="M8.5 12.5L10.5 14.5L15.5 9.5" strokeLinecap="round" strokeLinejoin="round" stroke="currentColor" />
-</>)
+export const CheckIcon = solar(
+  <path d="m5 12 4 4L19 6" strokeLinecap="round" strokeLinejoin="round" stroke="currentColor" />
+)
 
 export const HelpIcon = solar(<g stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
   <circle cx="12" cy="12" r="9" />
@@ -54,6 +53,11 @@ export const DownIcon = solar(<>
   <path data-solar-duotone-detail="" d="M12 8.5L15 12L9 19" strokeLinecap="round" strokeLinejoin="round" stroke="currentColor" />
   </g>
 </>)
+
+export const DownloadIcon = solar(<g stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+  <path d="M3 15C3 17.8284 3 19.2426 3.87868 20.1213C4.75736 21 6.17157 21 9 21H15C17.8284 21 19.2426 21 20.1213 20.1213C21 19.2426 21 17.8284 21 15" />
+  <path d="M12 3V16M12 16L16 11.625M12 16L8 11.625" />
+</g>)
 
 export const FlagIcon = solar(<>
   <path d="M5 4.00004L7.47067 3.50591C9.1212 3.1758 10.8321 3.33288 12.3949 3.95801L12.5986 4.03947C14.1597 4.66393 15.878 4.78055 17.5092 4.37274C18.2665 4.18343 19 4.75617 19 5.53673V12.9038C19 13.548 18.5615 14.1097 17.9364 14.2659L17.722 14.3195C15.9524 14.7619 14.0885 14.6354 12.3949 13.958C10.8321 13.3329 9.1212 13.1758 7.47067 13.5059L5 14" strokeLinecap="round" stroke="currentColor" data-solar-secondary="" />

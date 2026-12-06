@@ -166,7 +166,9 @@ class ApiTests(unittest.TestCase):
     def test_pronunciations_persist_and_change_only_the_text_sent_to_the_engine(self):
         source = "«Narration»، narrationی، narration‌های بعدی، narrations، prenarration، نریشن، نَریشن، كسری و Audio."
         expected = "«نِرِیشِن»، نِرِیشِنی، نِرِیشِن‌های بعدی، narrations، prenarration، نِرِیشِن، نَریشن، کَسْرا و awdio."
-        with patch.object(Provisioner, "status", return_value={"ready": True, "job": {"state": "done"}}), \
+        with patch.object(Provisioner, "status", return_value={
+            "ready": True, "job": {"state": "done"}, "download_bytes": 1, "required_bytes": 1,
+        }), \
                 patch("backend.app.Runtime", return_value=SimpleNamespace(job={"state": "ready", "devices": ["cpu"]})), \
                 patch("backend.app.Generator.start", return_value={"state": "running"}) as start:
             from backend.app import create_app
@@ -228,7 +230,8 @@ class ApiTests(unittest.TestCase):
         from fastapi.testclient import TestClient
         from backend.app import create_app
         runtime = SimpleNamespace(job={"state": "checking"})
-        model = {"ready": False, "job": {"state": "validate"}}
+        model = {"ready": False, "job": {"state": "validate"}, "required_bytes": 1, "free_bytes": 2,
+                 "download_progress": {"saved": 0}, "download_bytes": 1}
         with patch.dict(os.environ, {"PVS_DATA_DIR": self.temp.name}), \
                 patch("backend.app.Runtime", return_value=runtime), \
                 patch.object(Provisioner, "status", return_value=model):
