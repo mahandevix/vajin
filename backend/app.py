@@ -8,6 +8,7 @@ import sys
 import wave
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -16,8 +17,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from .hardware import detect_hardware, recommendation_limits
 from .jobs import Generator
 from .models import Provisioner
+from .omnivoice import PACKAGES, SPEECH_TAGS, OmniProvisioner, preserve_speech_tags, recommended_package
 from .pronunciation import WORD, apply_pronunciations, word_key
 from .runtime import Runtime, installation_details
 from .storage import Storage, data_directory
@@ -31,6 +34,8 @@ VOICE_LIMIT = 25 * 1024 * 1024
 CSP = ("default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
        "form-action 'self'; media-src 'self' blob:; img-src 'self' data:")
 TEXT_LIMIT = 100_000
+CHATTERBOX_ID = "chatterbox"
+ModelId = Literal[CHATTERBOX_ID, *PACKAGES]
 
 
 class Install(BaseModel):
@@ -45,10 +50,18 @@ class Options(BaseModel):
     seed: int | None = Field(None, ge=0, le=4294967295)
 
 
+class OmniOptions(BaseModel):
+    num_step: int = Field(32, ge=8, le=64)
+    speed: float = Field(1.0, ge=0.5, le=2.0)
+    guidance_scale: float = Field(2.0, ge=0.0, le=6.0)
+    seed: int | None = Field(None, ge=0, le=4294967295)
+
+
 class Generate(BaseModel):
     text: str = Field(min_length=1, max_length=TEXT_LIMIT)
     voice_id: UUID | None = None
     options: Options = Field(default_factory=Options)
+    omni_options: OmniOptions = Field(default_factory=OmniOptions)
 
 
 class NarrationExport(BaseModel):
@@ -59,11 +72,13 @@ class Preferences(BaseModel):
     language: str = Field(pattern=r"^(fa|en)$")
     theme: str = Field(pattern=r"^(system|dark|light)$")
     device: str = Field(pattern=r"^(auto|cpu|mps|cuda)$")
+    model_id: ModelId | None = None
 
 
 class VoiceInfo(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=400)
+    reference_text: str | None = Field(None, max_length=4000)
 
 
 class Pronunciation(BaseModel):
@@ -113,16 +128,25 @@ def open_restart_terminal(system: str) -> bool:
 def create_app(request_shutdown=None):
     pending = Storage(data_directory())
     model = Provisioner(pending.path / "models")
-    generator = Generator(model, pending)
+    omni_variants = {key: OmniProvisioner(pending.path / "models" / key, key, pending.path / "omnivoice-runtimes")
+                     for key in PACKAGES}
+    provisioners = {CHATTERBOX_ID: model, **omni_variants}
+    generator = Generator(model, pending, omni_variants)
     runtime = Runtime()
     runtime_installation = installation_details()
+    hardware = detect_hardware()
 
     @asynccontextmanager
     async def lifespan(app):
         model.start("validate")
+        for variant in omni_variants.values():
+            if variant.supported:
+                variant.start("validate")
         runtime.start()
         yield
         model.cancel.set()
+        for variant in omni_variants.values():
+            variant.cancel.set()
         generator.stop()
 
     app = FastAPI(title="Vajin – Persian AI Voice Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -157,6 +181,35 @@ def create_app(request_shutdown=None):
     def preferences():
         return pending.get("settings", "preferences") or {"language": "fa", "theme": "system", "device": "auto"}
 
+    def benchmark_signature(variant):
+        try:
+            runtime_version = variant.runtime_marker.stat().st_mtime_ns
+        except OSError:
+            return None
+        return [1, variant.revision, variant.device, runtime_version, hardware]
+
+    def speech_models():
+        chatterbox_status = model.status()
+        models = [{**chatterbox_status, "id": CHATTERBOX_ID, "supported": True,
+                   "usable": chatterbox_status["ready"] and runtime.job["state"] == "ready"
+                   and chatterbox_status["job"]["state"] != "install"}]
+        benchmarks = {item["id"]: item for item in pending.list("model_benchmarks")}
+        for key, variant in omni_variants.items():
+            status = variant.status()
+            usable = status["ready"] and status["job"]["state"] != "install"
+            model_status = {**status, "id": key, "usable": usable, "speech_tags": SPEECH_TAGS}
+            benchmark = benchmarks.get(key)
+            if usable and benchmark and benchmark["signature"] == benchmark_signature(variant):
+                model_status["benchmark"] = {name: value for name, value in benchmark.items()
+                                             if name not in {"id", "signature"}}
+            models.append(model_status)
+        return models
+
+    def active_speech_model(models):
+        ready = [model_status["id"] for model_status in models if model_status["usable"]]
+        preferred = preferences().get("model_id")
+        return preferred if preferred in ready else next(iter(ready), None)
+
     def device():
         devices = runtime.job["devices"]
         selected = preferences()["device"]
@@ -185,13 +238,20 @@ def create_app(request_shutdown=None):
 
     @app.get("/api/status")
     def status():
-        model_status = model.status()
+        models = speech_models()
+        model_status = models[0]
+        active = active_speech_model(models)
         runtime_status = runtime.job
-        if model_status["job"]["state"] == "validate" or runtime_status["state"] in {"idle", "checking"}:
+        if active:
+            startup_page = "studio"
+        elif any(item["job"]["state"] == "validate" for item in models) or runtime_status["state"] in {"idle", "checking"}:
             startup_page = None
         else:
-            startup_page = "studio" if model_status["ready"] and runtime_status["state"] == "ready" else "setup"
-        return {"token": TOKEN, "model": model_status, "runtime": runtime_status,
+            startup_page = "setup"
+        current_hardware = {**hardware, **recommendation_limits(hardware, pending.path / "models")}
+        recommended = recommended_package(current_hardware, models[1:])
+        return {"token": TOKEN, "model": model_status, "models": models, "active_model": active, "runtime": runtime_status,
+                "hardware": current_hardware, "recommended_model": recommended,
                 "startup_page": startup_page, "runtime_installation": runtime_installation,
                 "generation": generator.job, "active_device": generator.device,
                 "preferences": preferences(), "platform": f"{platform.system()} {platform.machine()}",
@@ -209,17 +269,62 @@ def create_app(request_shutdown=None):
 
     @app.post("/api/model")
     def install_model(body: Install):
+        return install_speech_model(CHATTERBOX_ID, body)
+
+    @app.post("/api/models/{model_id}/install")
+    def install_speech_model(model_id: ModelId, body: Install):
         path = Path(body.directory).expanduser() if body.directory else None
         if path is not None and (not path.is_absolute() or not path.is_dir()):
             raise HTTPException(422, "Enter the absolute path of the folder containing the downloaded files.")
-        if generator.active:
-            raise HTTPException(409, "Wait for generation to finish.")
-        try:
-            model.start("install", path)
-            generator.stop()
-        except RuntimeError as error:
-            raise HTTPException(409, str(error)) from error
-        return model.job
+        selected = provisioners[model_id]
+        if model_id in PACKAGES and not selected.supported:
+            raise HTTPException(409, "OmniVoice is unavailable on this operating system or processor.")
+        with generator.lock:
+            if generator.active:
+                raise HTTPException(409, "Wait for generation to finish.")
+            if model_id in PACKAGES and any(
+                variant.worker and variant.worker.is_alive() for variant in omni_variants.values()
+            ):
+                raise HTTPException(409, "Wait for OmniVoice setup to finish.")
+            try:
+                selected.start("install", path)
+                generator.stop()
+            except RuntimeError as error:
+                raise HTTPException(409, str(error)) from error
+        return selected.job
+
+    @app.delete("/api/models/{model_id}")
+    def delete_speech_model(model_id: ModelId, confirmed: bool = False):
+        if not confirmed:
+            raise HTTPException(422, "Confirm model deletion first.")
+        with generator.lock:
+            if generator.active:
+                raise HTTPException(409, detail={"code": "generation_busy", "message": "Wait for generation to finish."})
+            if model_id in PACKAGES and any(
+                variant.job["state"] == "install" for variant in omni_variants.values()
+            ):
+                raise HTTPException(409, detail={"code": "model_busy", "message": "Wait for OmniVoice setup to finish."})
+            models = speech_models()
+            was_active = active_speech_model(models) == model_id
+            selected = provisioners[model_id]
+            if model_id == CHATTERBOX_ID and generator.process:
+                generator.stop()
+            try:
+                selected.remove()
+            except RuntimeError as error:
+                raise HTTPException(409, detail={"code": "model_busy", "message": str(error)}) from error
+            except OSError as error:
+                raise HTTPException(500, detail={"code": "model_removal_failed",
+                                                  "message": "Some model files could not be removed."}) from error
+            if generator.job.get("model_id") == model_id and (
+                generator.job.get("checked") or generator.job.get("error")
+            ):
+                generator.job = {"state": "idle"}
+            saved = preferences()
+            remaining = active_speech_model(speech_models())
+            if was_active or saved.get("model_id") == model_id:
+                pending.put("settings", {"id": "preferences", **saved, "model_id": remaining})
+            return {"active_model": remaining}
 
     @app.post("/api/model/validate")
     def validate():
@@ -231,22 +336,47 @@ def create_app(request_shutdown=None):
 
     @app.post("/api/model/cancel")
     def cancel_download():
-        model.cancel.set()
+        return cancel_model_download(CHATTERBOX_ID)
+
+    @app.post("/api/models/{model_id}/cancel")
+    def cancel_model_download(model_id: ModelId):
+        provisioners[model_id].cancel.set()
         return {"ok": True}
 
-    def start_generation(job, check=False):
-        if not model.status()["ready"] or runtime.job["state"] != "ready":
-            raise HTTPException(409, "Finish installing the runtime and model first.")
-        if model.job["state"] == "install":
-            raise HTTPException(409, "Wait for the model installation to finish.")
-        try:
-            return generator.start({**job, "device": device()}, check=check)
-        except RuntimeError as error:
-            raise HTTPException(409, str(error)) from error
+    def start_generation(job, check=False, model_id=None, omni_options=None, reference_text=None):
+        with generator.lock:
+            models = speech_models()
+            model_id = model_id or active_speech_model(models)
+            selected = next((item for item in models if item["id"] == model_id), None)
+            if selected is None or not selected["usable"]:
+                raise HTTPException(409, "Finish installing the runtime and model first.")
+            if selected["job"]["state"] == "install":
+                raise HTTPException(409, "Wait for the model installation to finish.")
+            if model_id in PACKAGES and not check:
+                if job["reference"] and not reference_text:
+                    raise HTTPException(422, {"code": "reference_text_required",
+                                              "message": "Save the recording transcript in Voices to use it with OmniVoice."})
+                entries = pending.list("pronunciations")
+                spoken = preserve_speech_tags(job["text"], lambda text: apply_pronunciations(text, entries))
+                if len(spoken) > TEXT_LIMIT:
+                    raise HTTPException(422, "The text exceeds the synthesis limit after applying pronunciations.")
+                job = {**job, "options": omni_options, "spoken_text": spoken, "reference_text": reference_text}
+            if check and model_id in PACKAGES:
+                job = {**job, "benchmark_signature": benchmark_signature(omni_variants[model_id])}
+            try:
+                return generator.start({**job, "model_id": model_id,
+                                        "model_version": provisioners[model_id].version,
+                                        "device": provisioners[model_id].device if model_id in PACKAGES else device()}, check=check)
+            except RuntimeError as error:
+                raise HTTPException(409, str(error)) from error
 
     @app.post("/api/model/test")
     def test_model():
-        return start_generation({}, check=True)
+        return start_generation({}, check=True, model_id=CHATTERBOX_ID)
+
+    @app.post("/api/models/{model_id}/test")
+    def test_speech_model(model_id: ModelId):
+        return start_generation({}, check=True, model_id=model_id)
 
     @app.post("/api/generate")
     def generate(body: Generate):
@@ -261,7 +391,7 @@ def create_app(request_shutdown=None):
             "text": text, "spoken_text": spoken_text, "options": body.options.model_dump(),
             "voice_id": voice["id"] if voice else None, "voice": voice["name"] if voice else None,
             "reference": str(pending.path / "voices" / f"{voice['id']}.wav") if voice else None,
-        })
+        }, omni_options=body.omni_options.model_dump(), reference_text=(voice.get("reference_text") or "").strip() if voice else None)
 
     @app.get("/api/pronunciations")
     def pronunciations():
@@ -295,13 +425,14 @@ def create_app(request_shutdown=None):
 
     @app.post("/api/voices")
     async def create_voice(name: str = Form(max_length=80), description: str = Form(default="", max_length=400),
-                           consent: bool = Form(), audio: UploadFile = File()):
+                           consent: bool = Form(), audio: UploadFile = File(),
+                           reference_text: str = Form(default="", max_length=4000)):
         if not consent or not name.strip():
             raise HTTPException(422, {"code": "voice_form", "message": "Enter a voice name and confirm permission to use this recording."})
         if Path(audio.filename or "").suffix.lower() not in {".wav", ".mp3", ".flac", ".ogg"}:
             raise HTTPException(415, "Choose a WAV, MP3, FLAC, or OGG recording.")
-        if runtime.job["state"] != "ready":
-            raise HTTPException(409, "Install the audio runtime first.")
+        if runtime.job["state"] != "ready" and not any(variant.status()["ready"] for variant in omni_variants.values()):
+            raise HTTPException(409, "Set up a speech model first.")
         import soundfile as sf
         key = uuid4().hex
         raw = pending.path / "tmp" / key
@@ -333,7 +464,8 @@ def create_app(request_shutdown=None):
                     sf.write(path, waveform, stream.samplerate, format="WAV", subtype="PCM_16")
                 return duration
             duration = await asyncio.to_thread(convert)
-            return pending.put("voices", {"id": key, "name": name.strip(), "description": description.strip(), "duration": duration})
+            return pending.put("voices", {"id": key, "name": name.strip(), "description": description.strip(),
+                                          "duration": duration, "reference_text": reference_text.strip()})
         except sf.LibsndfileError as error:
             path.unlink(missing_ok=True)
             raise HTTPException(422, {"code": "voice_decode", "message": "This audio file could not be decoded."}) from error
@@ -345,7 +477,10 @@ def create_app(request_shutdown=None):
         item = get_item("voices", key)
         if not info.name.strip():
             raise HTTPException(422, "Enter a voice name.")
-        return pending.put("voices", {**item, "name": info.name.strip(), "description": info.description.strip()})
+        updated = {**item, "name": info.name.strip(), "description": info.description.strip()}
+        if "reference_text" in info.model_fields_set:
+            updated["reference_text"] = (info.reference_text or "").strip()
+        return pending.put("voices", updated)
 
     @app.get("/api/voices/{key}/audio")
     def voice_audio(key: UUID):
@@ -451,7 +586,12 @@ def create_app(request_shutdown=None):
 
     @app.put("/api/preferences")
     def set_preferences(body: Preferences):
-        return pending.put("settings", {"id": "preferences", **body.model_dump()})
+        with generator.lock:
+            saved = preferences()
+            if (body.model_id and body.model_id != saved.get("model_id")
+                    and not any(item["usable"] for item in speech_models() if item["id"] == body.model_id)):
+                raise HTTPException(409, "Install the speech model before selecting it.")
+            return pending.put("settings", {"id": "preferences", **saved, **body.model_dump(exclude_unset=True)})
 
     @app.post("/api/stop")
     def stop(body: StopOptions | None = None):

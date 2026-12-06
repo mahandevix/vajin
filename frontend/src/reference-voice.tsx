@@ -2,6 +2,47 @@ import { useEffect, useRef, useState, type FormEvent } from "react"
 import { api, ApiError, type Prefs, type Voice } from "./api"
 import { Button } from "./ui"
 
+export function ReferenceTranscriptField({ t, value, onChange }: {
+  t: (fa: string, en: string) => string
+  value?: string
+  onChange?: (value: string) => void
+}) {
+  return <label>
+    {t("متن دقیق صدای مرجع", "Reference recording transcript")}
+    <textarea name="reference_text" dir="auto" rows={3} maxLength={4000} value={value}
+      onChange={onChange && (event => onChange(event.target.value))} />
+    <small>{t("برای استفاده از این صدا در OmniVoice، متن همان فایل صوتی را بنویس.",
+      "To use this voice with OmniVoice, enter the exact words spoken in the recording.")}</small>
+  </label>
+}
+
+export function MissingVoiceTranscriptDialog({ voice, t, onEdit, onClose }: {
+  voice: Voice
+  t: (fa: string, en: string) => string
+  onEdit: () => void
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+
+  return <dialog ref={dialog} className="form-dialog" aria-labelledby="missing-transcript-title"
+    aria-describedby="missing-transcript-description" onCancel={event => { event.preventDefault(); onClose() }}>
+    <h2 id="missing-transcript-title">{t("صدای مرجع به متن نیاز دارد", "This reference voice needs a transcript")}</h2>
+    <p id="missing-transcript-description">{t(
+      `برای استفاده از «${voice.name}» با OmniVoice، در بخش صداها متن دقیق همان فایل صوتی را وارد و ذخیره کن.`,
+      `To use “${voice.name}” with OmniVoice, save the exact words spoken in its recording in Voices.`,
+    )}</p>
+    <div className="row">
+      <Button onClick={onEdit}>{t("ویرایش صدا", "Edit voice")}</Button>
+      <Button variant="outline" onClick={onClose}>{t("بعداً", "Later")}</Button>
+    </div>
+  </dialog>
+}
+
 export function ReferenceVoiceDialog({ t, language, runtimeReady, onSave, onClose }: {
   t: (fa: string, en: string) => string
   language: Prefs["language"]
@@ -67,6 +108,7 @@ export function ReferenceVoiceDialog({ t, language, runtimeReady, onSave, onClos
       <label>{t("توضیحات", "Description")}<input name="description" maxLength={400}/></label>
       <label>{t("نمونهٔ صوتی", "Reference recording")}<input name="audio" type="file" accept=".wav,.mp3,.flac,.ogg" required onChange={event => { const file = event.target.files?.[0]; setReferencePreview(file ? URL.createObjectURL(file) : "") }} /></label>
       {referencePreview && <audio controls src={referencePreview} />}
+      <ReferenceTranscriptField t={t} />
       <p>{t("WAV، MP3، FLAC یا OGG، از ۵ تا ۳۰ ثانیه و حداکثر ۲۵ مگابایت.", "WAV, MP3, FLAC, or OGG, 5–30 seconds and up to 25 MB.")}</p>
       <label className="check"><input name="consent" type="checkbox" required value="true" />{t("برای استفاده از این صدا اجازه دارم.", "I have permission to use this voice.")}</label>
       {voiceError && <p className="error" role="alert" dir="auto">{voiceError}</p>}

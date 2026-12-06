@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { AdvancedSettings } from "./advanced-settings"
-import { AddIcon, BookIcon, CheckIcon, ChipIcon, DatabaseIcon, DownIcon, EditorIcon, FlagIcon, GlobeIcon, HelpIcon, HistoryIcon, MusicIcon, RepeatIcon, SettingsIcon, VoiceIcon } from "./solar-icons"
-import { api, exportNarration, type Entry, type Options, type Page, type Prefs, type Status, type Voice } from "./api"
+import { AddIcon, BookIcon, CheckIcon, ChipIcon, DatabaseIcon, DownIcon, DownloadIcon, EditorIcon, FlagIcon, GlobeIcon, HelpIcon, HistoryIcon, MusicIcon, RepeatIcon, SettingsIcon, VoiceIcon } from "./solar-icons"
+import { api, ApiError, exportNarration, type Entry, type ModelId, type OmniOptions, type Options, type Page, type Prefs, type SpeechModel, type Status, type Voice } from "./api"
 import { NarrationOutput, updateNarration, type Paragraph } from "./narration"
 import { PronunciationDialog, PronunciationPage, selectedPronunciationWord } from "./pronunciation"
-import { ReferenceVoiceDialog } from "./reference-voice"
+import { MissingVoiceTranscriptDialog, ReferenceTranscriptField, ReferenceVoiceDialog } from "./reference-voice"
 import { RestartInstructions, StopServerButton, type StopResult } from "./server-stop"
 import { Button, Select } from "./ui"
 import "./style.css"
 
 const defaults: Options = { exaggeration: .55, temperature: .60, cfg_weight: .50, repetition_penalty: 1.6, seed: null }
+const omniDefaults: OmniOptions = { num_step: 32, speed: 1, guidance_scale: 2, seed: null }
 const presets = [
   ["Default", "پیش‌فرض", .55], ["Formal", "رسمی", .40], ["Conversational", "محاوره‌ای", .57],
   ["Documentary", "مستند", .44], ["Dramatic", "نمایشی", .67], ["News", "خبری", .37],
@@ -30,8 +31,38 @@ const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e
 const fallback: Prefs = { language: "fa", theme: "system", device: "auto" }
 const editorCharacterLimit = 2000
 
-function Panel({ title, icon, children, className = "" }: { title: string; icon?: ReactNode; children: ReactNode; className?: string }) {
-  return <section className={`panel ${className}`}><h2>{icon && <span className="panel-icon">{icon}</span>}{title}</h2>{children}</section>
+function SpeechTags({ tags, t, onInsert }: { tags: string[]; t: Translate; onInsert: (tag: string) => void }) {
+  const [expanded, setExpanded] = useState(false)
+  const list = useRef<HTMLDivElement>(null)
+  function toggle() {
+    if (expanded && list.current) list.current.scrollTop = 0
+    setExpanded(!expanded)
+  }
+
+  return <section className="advanced speech-tags" aria-labelledby="speech-tags-title">
+    <div className="speech-tags-heading">
+      <h3 id="speech-tags-title">{t("تگ‌های گفتاری", "Speech tags")}</h3>
+      {tags.length > 1 && <Button variant="ghost" aria-expanded={expanded} aria-controls="speech-tags-list" onClick={toggle}>
+        {expanded ? t("کمتر", "Less") : t("بیشتر", "More")}
+      </Button>}
+    </div>
+    <div id="speech-tags-list" ref={list} className={expanded ? "speech-tag-list is-expanded" : "speech-tag-list"}
+      role="group" aria-labelledby="speech-tags-title">
+      {tags.map(tag => <Button key={tag} variant="outline" onClick={() => onInsert(tag)}>
+        <bdi dir="ltr">{tag}</bdi>
+      </Button>)}
+    </div>
+  </section>
+}
+
+function Panel({ title, icon, headingActions, children, className = "" }: {
+  title: string; icon?: ReactNode; headingActions?: ReactNode; children: ReactNode; className?: string
+}) {
+  const heading = <h2>{icon && <span className="panel-icon">{icon}</span>}{title}</h2>
+  return <section className={`panel ${className}`}>
+    {headingActions ? <div className="panel-heading">{heading}{headingActions}</div> : heading}
+    {children}
+  </section>
 }
 
 function StartupDialog({ t, connectionLost }: { t: Translate; connectionLost: boolean }) {
@@ -54,83 +85,306 @@ function StartupDialog({ t, connectionLost }: { t: Translate; connectionLost: bo
   </dialog>
 }
 
-function Setup({ status, t, action, openStudio }: { status: Status; t: Translate; action: Action; openStudio: () => void }) {
+function modelLabel(model: SpeechModel, status: Status, t: Translate) {
+  const name = model.variant ? `${model.name} · ${model.variant}` : model.name
+  return model.id !== "chatterbox" && model.id === status.recommended_model
+    ? `${name} · ${t("پیشنهادی", "Recommended")}` : name
+}
+
+function ModelMetrics({ model, t }: { model: SpeechModel; t: Translate }) {
+  return <dl className="metrics">
+    <div><dt>{t("حجم تقریبی دانلود", "Estimated download")}</dt><dd dir="ltr">{size(model.download_bytes)}</dd></div>
+    <div><dt>{t("فضای پیشنهادی", "Recommended space")}</dt><dd dir="ltr">{size(model.required_bytes)}</dd></div>
+    <div><dt>{t("فضای آزاد", "Available space")}</dt><dd dir="ltr">{size(model.free_bytes)}</dd></div>
+    {model.memory_bytes != null && <div>
+      <dt>{t("رم تخمینی هنگام اجرا", "Estimated runtime memory")}</dt><dd dir="ltr">{model.memory_bytes / 1024 ** 3} GiB</dd>
+    </div>}
+  </dl>
+}
+
+const omniEngines = { torch: "PyTorch", onnx: "ONNX Runtime", mlx: "Apple MLX" }
+type OmniEngine = keyof typeof omniEngines
+
+function omniEngine(model: SpeechModel): OmniEngine {
+  if (model.runtime) return model.runtime
+  if (model.id.startsWith("omnivoice-mlx-")) return "mlx"
+  if (model.id.startsWith("omnivoice-onnx-")) return "onnx"
+  return "torch"
+}
+
+function omniVersion(model: SpeechModel) {
+  return model.variant?.replace(/^(?:PyTorch|ONNX|MLX) /, "") ?? model.name
+}
+
+function OmniVariantDialog({ variants, current, status, t, action, mode, onChoose, close }: {
+  variants: SpeechModel[]; current: SpeechModel; status: Status; t: Translate; action: Action
+  mode: "choose" | "remove"; onChoose: (id: ModelId) => void; close: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const removing = mode === "remove"
+  const [engine, setEngine] = useState<OmniEngine | "">(removing ? "" : omniEngine(current))
+  const [id, setId] = useState<ModelId | "">(removing ? "" : current.id)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteFailed, setDeleteFailed] = useState(false)
+  const selected = variants.find(variant => variant.id === id && omniEngine(variant) === engine)
+  const recommended = variants.find(variant => variant.id === status.recommended_model)
+  const engines = Array.from(new Set(variants.map(omniEngine)))
+  const engineVariants = variants.filter(variant => omniEngine(variant) === engine)
+  const recommendationLabel = t("پیشنهادی", "Recommended")
+  const canSubmit = selected && !deleting && (!removing ||
+    !["install", "validate"].includes(selected.job.state))
+
+  function changeEngine(next: OmniEngine | "") {
+    setEngine(next)
+    setDeleteFailed(false)
+    const matching = variants.filter(variant => omniEngine(variant) === next)
+    const preferred = matching.find(variant => variant.id === recommended?.id) ??
+      matching.find(variant => variant.id === current.id) ?? matching.find(variant => variant.supported) ?? matching[0]
+    setId(removing ? "" : preferred?.id ?? "")
+  }
+
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+
+  async function submitVersion() {
+    if (!canSubmit) return
+    if (!removing) {
+      onChoose(selected.id)
+      return
+    }
+    setDeleteFailed(false)
+    setDeleting(true)
+    if (await action(`models/${selected.id}?confirmed=true`, "DELETE")) close()
+    else {
+      setDeleting(false)
+      setDeleteFailed(true)
+    }
+  }
+
+  function versionLabel(variant: SpeechModel) {
+    const name = omniVersion(variant)
+    if (!removing) return variant.id === recommended?.id ? `${name} · ${recommendationLabel}` : name
+    const labels = [name]
+    if (variant.id === status.active_model) labels.push(t("فعال", "Active"))
+    if (variant.ready) labels.push(t("نصب‌شده", "Installed"))
+    else if (variant.installed) labels.push(t("فایل‌های نصب", "Installation files"))
+    return labels.join(" · ")
+  }
+
+  return <dialog ref={dialog} className="form-dialog omni-variant-dialog" aria-labelledby="omni-variant-title"
+    onCancel={event => { event.preventDefault(); if (!deleting) close() }}>
+    <h2 id="omni-variant-title">{removing
+      ? t("حذف یک نسخهٔ OmniVoice", "Remove an OmniVoice version")
+      : t("نسخه‌های OmniVoice", "OmniVoice versions")}</h2>
+    {removing && <p>{t("نسخه‌ای را برای حذف انتخاب کنید. فایل‌های مشترک و نسخه‌های دیگر باقی می‌مانند.", "Choose one version to remove. Shared files and other versions are kept.")}</p>}
+    <fieldset className="omni-selectors" disabled={deleting}>
+      <label>{t("موتور اجرا", "Runtime engine")}
+        <Select value={engine} onChange={event => changeEngine(event.target.value as OmniEngine | "")}>
+          {removing && <option value="">{t("انتخاب موتور", "Choose an engine")}</option>}
+          {engines.map(item => <option key={item} value={item}>
+            {omniEngines[item]}{!removing && recommended && item === omniEngine(recommended) && ` · ${recommendationLabel}`}
+          </option>)}
+        </Select>
+      </label>
+      <label>{t("مدل", "Model")}
+        <Select value={selected?.id ?? ""} disabled={!engine}
+          onChange={event => { setId(event.target.value as ModelId | ""); setDeleteFailed(false) }}>
+          {(removing || !selected) && <option value="">{t("انتخاب مدل", "Choose a model")}</option>}
+          {engineVariants.map(variant => <option key={variant.id} value={variant.id}
+            disabled={removing && ["install", "validate"].includes(variant.job.state)}>{versionLabel(variant)}</option>)}
+        </Select>
+      </label>
+    </fieldset>
+    {removing && selected && <p>{t("فایل‌های این مدل حذف می‌شوند.", "This model’s files will be deleted.")}</p>}
+    {deleteFailed && <p className="error" role="alert">{t("حذف نسخه انجام نشد. دوباره تلاش کنید.", "The version could not be removed. Try again.")}</p>}
+    <div className="row">
+      <Button disabled={!canSubmit} onClick={() => void submitVersion()}>
+        {removing ? t("تأیید حذف", "Confirm deletion") : t("انتخاب نسخه", "Select version")}
+      </Button>
+      <Button variant="outline" disabled={deleting} onClick={close}>{t("انصراف", "Cancel")}</Button>
+    </div>
+  </dialog>
+}
+
+function ModelSetup({ model, status, t, action, chooseVariant, removeVariant }: {
+  model: SpeechModel; status: Status; t: Translate; action: Action
+  chooseVariant?: () => void; removeVariant?: () => void
+}) {
   const [folder, setFolder] = useState("")
-  const { model, runtime, generation, runtime_installation: installation } = status
-  const estimate = installation.estimate
-  const job = model.job
-  const transfer = model.download_progress
-  const busy = job.state === "install" || job.state === "validate"
-  const pending = runtime.state === "installing" || runtime.state === "checking"
-  const ready = runtime.state === "ready" && model.ready
-  return <div className="setup">
-    <Panel title={t("محیط پردازش", "Processing runtime")} icon={<span className="step">1</span>}>
-      <p>{t("PyTorch، Chatterbox و کتابخانه‌های صوتی در محیط جداگانهٔ Python نصب می‌شوند.", "PyTorch, Chatterbox and audio libraries install in an isolated Python environment.")}</p>
-      <div className="facts"><span dir="ltr">{status.platform} · Python {status.python}</span><span>{runtime.state === "ready" ? t("آماده", "Ready") : pending ? t("در حال آماده‌سازی…", "Preparing…") : t("نیاز به نصب", "Installation required")}</span></div>
-      {estimate && <dl className="metrics">
-        <div><dt>{t("دانلود وابستگی‌ها", "Dependency download")}</dt><dd dir="ltr">~{estimate.download_mb.join("–")} MB</dd></div>
-        <div><dt>{t("فضای آزاد پیشنهادی برای نصب", "Recommended free space for installation")}</dt><dd dir="ltr">~{estimate.workspace_gb} GB</dd></div>
-      </dl>}
-      <p>{t("این برآورد برای نصب تازهٔ موتور است. Python و فایل‌های مدل جداگانه حساب می‌شوند.", "This estimate covers a fresh engine install. Python and model files are separate.")}</p>
-      <details>
-        <summary>{t("نسخه‌ها و پیش‌نیازها", "Versions and prerequisites")}</summary>
-        <p><bdi>Python {installation.python_supported}</bdi>
-          {t(" پشتیبانی می‌شود.", " is supported.")}
-          {estimate && <> {t("اگر Python نصب نیست، حجم نصب‌کنندهٔ مرجع", "If Python is missing, the reference installer is")} <bdi>{installation.python_installer_version} · {estimate.python_installer_mb} MB</bdi>. <a href="https://www.python.org/downloads/release/python-31210/" target="_blank" rel="noreferrer">{t("دریافت از Python.org", "Download from Python.org")}</a></>}
-        </p>
-        <ul>{installation.packages.map(dependency => <li key={dependency}><bdi>{dependency.replace("==", " ")}</bdi></li>)}</ul>
-      </details>
-      {runtime.state !== "ready" && <div className="row">
-        <Button disabled={pending} onClick={() => action("runtime")}>{t("نصب وابستگی‌ها", "Install dependencies")}</Button>
-        <details><summary>{t("نصب دستی", "Manual installation")}</summary><code dir="ltr">python -m pip install -r backend/requirements-engine.txt</code><p>{t("دستور را داخل محیط مجازی برنامه اجرا کنید و برنامه را دوباره راه‌اندازی کنید.", "Run inside the application virtual environment and restart the app.")}</p></details>
+  const [deleting, setDeleting] = useState(false)
+  const { runtime, generation, runtime_installation: installation } = status
+  const { job, download_progress: transfer } = model
+  const provisioning = job.state === "install" || job.state === "validate"
+  const busy = provisioning || deleting
+  const generating = generation.state === "running"
+  const omni = model.id !== "chatterbox"
+  const route = `models/${model.id}`
+  const test = generation.model_id === model.id
+  const runtimeBusy = runtime.state === "installing" || runtime.state === "checking"
+  const omniSetupBusy = omni && status.models.some(item => item.id !== "chatterbox" &&
+    ["install", "validate"].includes(item.job.state))
+  const pressure = status.hardware?.memory_pressure
+  const memoryBusy = pressure === "warning" || pressure === "critical"
+  async function deleteModel() {
+    const name = model.variant ? `${model.name} ${model.variant}` : model.name
+    if (!confirm(t(
+      `فایل‌های مدل ${name} حذف شوند؟ برای استفادهٔ دوباره باید مدل را نصب کنید.`,
+      `Delete the ${name} model files? You’ll need to reinstall the model to use it again.`,
+    ))) return
+    setDeleting(true)
+    try {
+      await action(`${route}?confirmed=true`, "DELETE")
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const deleteButton = omni
+    ? removeVariant && <Button variant="outline" className="clear-history" aria-haspopup="dialog"
+      disabled={generating || omniSetupBusy} onClick={removeVariant}>
+      {t("حذف یک نسخه", "Remove a version")}
+    </Button>
+    : model.installed && <Button variant="outline" className="clear-history"
+      disabled={busy || generating} onClick={() => void deleteModel()}>
+      {deleting ? t("در حال حذف…", "Deleting…") : t("حذف فایل‌های مدل", "Delete model files")}
+    </Button>
+
+  return <Panel title={model.name} headingActions={<div className="model-status">
+    {model.usable
+      ? <span className="model-badge model-badge-ready"><CheckIcon size={15} />{t("آماده", "Ready")}</span>
+      : model.supported && <span className="model-badge">{busy ? t("در حال آماده‌سازی…", "Preparing…") : t("نیاز به نصب", "Installation required")}</span>}
+    {status.active_model === model.id && <span className="model-badge">{t("مدل فعال", "Active model")}</span>}
+  </div>}>
+    {chooseVariant && <div className="row spread">
+      <span>{t("موتور و مدل", "Engine and model")} · <bdi>{omniEngines[omniEngine(model)]} / {omniVersion(model)}</bdi>
+        {status.recommended_model === model.id && <> · {t("پیشنهادی", "Recommended")}</>}
+      </span>
+      <Button variant="outline" aria-haspopup="dialog" onClick={chooseVariant}>
+        {t("انتخاب موتور و مدل", "Choose engine and model")}
+      </Button>
+    </div>}
+    {chooseVariant && !status.recommended_model && <p role="status">
+      {memoryBusy
+        ? t("فشار حافظهٔ دستگاه بالاست. پیشنهاد مدل پس از عادی‌شدن وضعیت حافظه نمایش داده می‌شود.",
+          "Memory pressure is elevated. A recommendation can appear once memory pressure returns to normal.")
+        : t("در شرایط فعلی دستگاه، نسخه‌ای پیشنهاد نشده است.",
+          "No version is recommended under the current system conditions.")}
+    </p>}
+    {!model.supported ? <>
+      <p>{t("این مدل برای سیستم‌عامل یا پردازندهٔ فعلی در دسترس نیست.", "This model is unavailable on this operating system or processor.")}</p>
+      {deleteButton && <div className="row">{deleteButton}</div>}
+    </> : <>
+      {!omni && runtime.state !== "ready" && <div className="stack">
+        <p>{t("این مدل به محیط پردازش Chatterbox نیاز دارد.", "This model needs the Chatterbox processing runtime.")}</p>
+        <div className="row">
+          <Button variant="outline" disabled={runtimeBusy} onClick={() => action("runtime")}>
+            {runtimeBusy ? t("در حال آماده‌سازی…", "Preparing runtime…") : t("نصب محیط پردازش", "Install runtime")}
+          </Button>
+        </div>
+        <details>
+          <summary>{t("پیش‌نیازهای محیط پردازش", "Runtime prerequisites")}</summary>
+          <p><bdi>Python {installation.python_supported}</bdi>
+            {installation.estimate && <bdi> · ~{installation.estimate.download_mb.join("–")} MB</bdi>}</p>
+          <ul>{installation.packages.map(dependency => <li key={dependency}><bdi>{dependency.replace("==", " ")}</bdi></li>)}</ul>
+          <code dir="ltr">python -m pip install -r backend/requirements-engine.txt</code>
+        </details>
+        {runtime.error && <p className="error" dir="auto">{runtime.error}</p>}
       </div>}
-      {runtime.state === "error" && <p className="error" dir="auto">{runtime.error}</p>}
-    </Panel>
-    <Panel title={t("مدل گفتار فارسی", "Persian speech model")} icon={<span className="step">2</span>}>
-      <div className="model-title" dir="ltr">Chatterbox Persian Expressive <span>V{model.version}</span></div>
-      <p>{t("تبدیل متن و بازآفرینی صدای مرجع روی همین دستگاه انجام می‌شود.", "Synthesis and reference voice cloning run on this device.")}</p>
-      <dl className="metrics">
-        <div><dt>{t("حجم تقریبی دانلود", "Estimated download")}</dt><dd dir="ltr">{size(model.download_bytes)}</dd></div>
-        <div><dt>{t("فضای پیشنهادی مدل", "Recommended model space")}</dt><dd dir="ltr">{size(model.required_bytes)}</dd></div>
-        <div><dt>{t("فضای آزاد", "Available space")}</dt><dd dir="ltr">{size(model.free_bytes)}</dd></div>
-      </dl>
-      <p className="path" dir="ltr">{model.directory}</p>
-      {!model.ready && transfer && (busy || transfer.saved > 0) && <div className="transfer">
+      {omni && <p>{t("در اولین نصب، وابستگی‌های موتور جداگانه نصب می‌شوند. وزن‌ها برای استفادهٔ غیرتجاری منتشر شده‌اند.",
+        "The first installation also installs the separate runtime. The weights are released for non-commercial use.")}{" "}
+        <a href={model.source_url} target="_blank" rel="noreferrer">{t("منبع و مجوز", "Source and license")}</a></p>}
+      <ModelMetrics model={model} t={t} />
+      {model.benchmark && <p>{t(
+        `آزمایش روی این دستگاه: ${model.benchmark.elapsed.toFixed(1)} ثانیه برای تولید ${model.benchmark.duration.toFixed(1)} ثانیه صدا`,
+        `Local test: ${model.benchmark.elapsed.toFixed(1)} s to generate ${model.benchmark.duration.toFixed(1)} s of audio`,
+      )}</p>}
+      {job.phase === "runtime" && <p role="status">{t("در حال نصب موتور OmniVoice…", "Installing the OmniVoice runtime…")}</p>}
+      {!model.usable && transfer && job.phase !== "runtime" && (provisioning || transfer.saved > 0) && <div className="transfer">
         <div className="spread">
-          <span>{t("پیشرفت کل دانلود مدل", "Overall model download")}</span>
+          <span>{t("پیشرفت دانلود", "Download progress")}</span>
           <span dir="ltr">{size(transfer.saved)} / {size(transfer.total)}</span>
         </div>
-        <progress aria-label={t("پیشرفت کل دانلود مدل", "Overall model download")} value={transfer.saved} max={transfer.total} />
+        <progress aria-label={`${t("پیشرفت دانلود", "Download progress")} · ${model.name}`}
+          value={transfer.saved} max={transfer.total || undefined} />
         {job.file && <p role="status">
-          {job.phase === "checking_prefix" ? t("در حال تطبیق بخش ذخیره‌شده برای ادامهٔ دانلود", "Matching saved bytes before resuming") :
+          {job.phase === "checking_prefix" ? t("در حال بررسی فایل ناقص", "Checking the saved download") :
             job.phase === "verifying" ? t("در حال بررسی سلامت فایل", "Verifying file integrity") :
-            job.phase === "connecting" ? t("در حال اتصال برای دریافت فایل", "Connecting to download file") :
-            t("در حال دریافت فایل", "Downloading file")} · <bdi>{job.file}</bdi>
+            job.phase === "extracting" ? t("در حال آماده‌سازی موتور", "Preparing the local runtime") :
+            job.phase === "connecting" ? t("در حال اتصال", "Connecting") :
+            t("در حال دریافت فایل", "Downloading")} · <bdi>{job.file}</bdi>
           {!!job.speed && <> · <bdi>{size(job.speed)}/s</bdi></>}
         </p>}
       </div>}
       {job.error && <p className="error" dir="auto">{job.error}</p>}
       <div className="row">
-        {model.ready ? <span className="good"><CheckIcon size={17} />{t("فایل‌ها آماده‌اند", "Files verified")}</span> :
-          <Button disabled={busy} onClick={() => action("model", "POST", {})}><DownIcon size={16} />{t("دانلود مدل", "Download model")}</Button>}
-        {busy && <Button variant="outline" onClick={() => action("model/cancel")}>{t("لغو", "Cancel")}</Button>}
-        {!model.ready && <details><summary>{t("دریافت دستی", "Manual download")}</summary>
-          <p>{t("این فایل‌ها را در یک پوشه قرار دهید و مسیر کامل پوشه را وارد کنید. برنامه اسکریپت موتور و توکن‌ساز را از منبع رسمی می‌گیرد.", "Save these files in one folder and enter its full path. The app fetches the engine script and tokenizer from their official sources.")}</p>
-          <ul>{model.files.map(file => <li key={file.name}><a href={file.url} target="_blank" rel="noreferrer" dir="ltr">{file.name}</a></li>)}</ul>
-          <form className="row" onSubmit={event => { event.preventDefault(); void action("model", "POST", { directory: folder }) }}>
-            <label>{t("مسیر پوشه", "Folder path")}<input dir="ltr" value={folder} onChange={event => setFolder(event.target.value)} required /></label>
-            <Button type="submit" variant="outline" disabled={busy}>{t("بررسی و وارد کردن", "Validate and import")}</Button>
-          </form>
-        </details>}
+        {!model.ready && <Button disabled={busy || generating || omniSetupBusy} onClick={() => action(`${route}/install`, "POST", {})}>
+          <DownloadIcon size={16} />{t("دانلود مدل", "Download model")}
+        </Button>}
+        {provisioning && <Button variant="outline" onClick={() => action(`${route}/cancel`)}>{t("لغو", "Cancel")}</Button>}
+        {model.usable && <Button variant="outline" disabled={busy || generating} onClick={() => action(`${route}/test`)}>
+          {t("آزمایش مدل", "Test model")}
+        </Button>}
+        {deleteButton}
+        {test && generating && generation.testing && <Button variant="outline" onClick={() => action("generate/cancel")}>{t("لغو آزمایش", "Cancel test")}</Button>}
+        {test && generation.checked && <span className="good">{t("آزمایش تولید صدا موفق بود", "Speech test passed")}</span>}
       </div>
-    </Panel>
-    {ready && <div className="row">
-      <Button variant="outline" disabled={generation.state === "running"} onClick={() => action("model/test")}>{t("آزمایش موتور", "Test the engine")}</Button>
-      <Button onClick={openStudio}>{t("ورود به استودیو", "Open Studio")}</Button>
-      {generation.state === "running" && <span role="status">{t("در حال آزمایش…", "Testing…")}</span>}
-      {generation.checked && <span className="good">{t("آزمایش تولید صدا موفق بود", "Speech test passed")} · {generation.device}</span>}
-      {generation.error && <span className="error" dir="auto">{generation.error}</span>}
-    </div>}
+      {test && generation.error && <p className="error" dir="auto">{generation.error}</p>}
+      {!model.ready && <details className="advanced model-import">
+        <summary className="advanced-summary">
+          {t("وارد کردن فایل‌های دانلودشده", "Import downloaded files")}
+          <DownIcon className="advanced-chevron" size={18} />
+        </summary>
+        <div className="advanced-content model-import-content">
+          <p>{t("این فایل‌ها را در یک پوشه قرار دهید و مسیر همان پوشه را وارد کنید.",
+            "Put these files in one folder and enter that folder’s path.")}</p>
+          <ul className="model-import-files">
+            {model.files.map(file => <li key={file.name}>
+              <bdi dir="ltr">{file.name}</bdi>
+              <a className="download model-import-download" href={file.url} target="_blank" rel="noreferrer"
+                aria-label={`${t("دانلود", "Download")} ${file.name}`}>
+                <DownloadIcon size={16} />{t("دانلود", "Download")}
+              </a>
+            </li>)}
+          </ul>
+          <form className="model-import-form" onSubmit={event => {
+            event.preventDefault()
+            void action(`${route}/install`, "POST", { directory: folder })
+          }}>
+            <label>{t("مسیر پوشه", "Folder path")}
+              <input dir="ltr" value={folder} onChange={event => setFolder(event.target.value)} required />
+            </label>
+            <Button type="submit" variant="outline" disabled={busy || generating || omniSetupBusy}>
+              <CheckIcon size={16} />{t("بررسی و وارد کردن", "Validate and import")}
+            </Button>
+          </form>
+        </div>
+      </details>}
+    </>}
+  </Panel>
+}
+
+function Setup({ status, t, action, openStudio }: { status: Status; t: Translate; action: Action; openStudio: () => void }) {
+  const [selectedOmni, setSelectedOmni] = useState<ModelId>()
+  const [omniDialog, setOmniDialog] = useState<"choose" | "remove">()
+  const chatterbox = status.models.find(model => model.id === "chatterbox")
+  const variants = status.models.filter(model => model.id.startsWith("omnivoice"))
+  const installed = variants.filter(variant => variant.installed)
+  const findOmni = (id: ModelId | null | undefined) => variants.find(model => model.id === id)
+  const omni = findOmni(selectedOmni) ?? findOmni(status.active_model) ?? findOmni(status.recommended_model) ?? variants[0]
+  return <div className="setup">
+    <div className="row spread">
+      <p>{t("برای شروع، نصب یک مدل گفتار کافی است.", "Install one speech model to get started.")}</p>
+      {status.active_model && <Button onClick={openStudio}>{t("ورود به استودیو", "Open Studio")}</Button>}
+    </div>
+    {chatterbox && <ModelSetup model={chatterbox} status={status} t={t} action={action} />}
+    {omni && <ModelSetup key={omni.id} model={omni} status={status} t={t} action={action}
+      chooseVariant={() => setOmniDialog("choose")} removeVariant={installed.length ? () => setOmniDialog("remove") : undefined} />}
+    {omni && omniDialog && <OmniVariantDialog variants={omniDialog === "remove" ? installed : variants}
+      current={omni} status={status} t={t} action={action} mode={omniDialog}
+      onChoose={id => { setSelectedOmni(id); setOmniDialog(undefined) }} close={() => setOmniDialog(undefined)} />}
   </div>
 }
 
@@ -174,10 +428,15 @@ function App() {
   const [stopped, setStopped] = useState<StopResult>()
   const [elapsedClock, setElapsedClock] = useState(() => Date.now())
   const [editing, setEditing] = useState<Voice>()
+  const [transcriptPrompt, setTranscriptPrompt] = useState<Voice>()
+  const promptedVoice = useRef<string | undefined>(undefined)
+  const speechEditor = useRef<HTMLTextAreaElement>(null)
+  const [savingVoiceEdit, setSavingVoiceEdit] = useState(false)
   const [addingVoice, setAddingVoice] = useState(false)
   const [clearingHistory, setClearingHistory] = useState(false)
   const pref = status?.preferences ?? fallback
   const t: Translate = (fa, en) => pref.language === "fa" ? fa : en
+  const { language, theme, device } = pref
   const editorOverLimit = text.length > editorCharacterLimit
   const pronunciationShortcut = status?.platform.startsWith("Darwin") ? "Option + Shift + D" : "Alt + Shift + D"
   const restartTerminal = status?.platform.startsWith("Windows") ? "PowerShell" : "Terminal"
@@ -187,11 +446,17 @@ function App() {
     setSelectedWord("")
     setSpeech(current => updateNarration(current, next))
   }
+  const lastStatusRequest = useRef(0)
+  const previousActiveModel = useRef<ModelId | null | undefined>(undefined)
   const refresh = async () => {
+    const request = ++lastStatusRequest.current
     const next = await api<Status>("status")
+    if (request !== lastStatusRequest.current) return next
+    const lostModel = previousActiveModel.current && !next.active_model && next.startup_page === "setup"
+    if (next.active_model || next.startup_page === "setup") previousActiveModel.current = next.active_model
     setStatus(next)
     setElapsedClock(Date.now())
-    setPage(current => current ?? next.startup_page ?? undefined)
+    setPage(current => lostModel ? "setup" : current ?? next.startup_page ?? undefined)
     return next
   }
   const refreshItems = async () => {
@@ -200,6 +465,14 @@ function App() {
     setHistory(savedHistory)
   }
   const showError = (error: unknown) => setMessage(error instanceof Error ? error.message : String(error))
+  const modelDeletionError = (error: unknown) => {
+    const detail = error instanceof ApiError ? error.detail as { code?: string } | null : null
+    switch (detail?.code) {
+      case "generation_busy": return t("صبر کنید تا تولید صدا تمام شود.", "Wait for generation to finish.")
+      case "model_busy": return t("صبر کنید تا آماده‌سازی مدل تمام شود.", "Wait for model provisioning to finish.")
+      default: return t("حذف فایل‌های مدل کامل نشد. دوباره تلاش کنید.", "Could not finish deleting the model files. Try again.")
+    }
+  }
   useEffect(() => {
     if (stopped) return
     void refreshItems().catch(showError)
@@ -247,8 +520,35 @@ function App() {
       await Promise.all([refresh(), refreshItems()])
       return true
     } catch (error) {
-      showError(error)
+      if (method === "DELETE" && path.startsWith("models/")) {
+        setMessage(modelDeletionError(error))
+      } else {
+        showError(error)
+      }
       return false
+    }
+  }
+
+  async function saveVoiceEdit(draft: Voice) {
+    if (savingVoiceEdit) return
+    const transcript = (draft.reference_text ?? "").trim()
+    setMessage("")
+    setSavingVoiceEdit(true)
+    try {
+      const saved = await api<Voice>(`voices/${draft.id}`, "PUT", {
+        name: draft.name, description: draft.description, reference_text: transcript,
+      })
+      if ((saved.reference_text ?? "") !== transcript) {
+        setMessage(t("متن مرجع ذخیره نشد. سرور واجین را دوباره راه‌اندازی کن و متن را در بخش صداها ذخیره کن.",
+          "The transcript was not saved. Restart the Vajin server and save the transcript in Voices."))
+        return
+      }
+      setVoices(current => current.map(item => item.id === saved.id ? saved : item))
+      setEditing(undefined)
+    } catch (error) {
+      showError(error)
+    } finally {
+      setSavingVoiceEdit(false)
     }
   }
 
@@ -276,14 +576,25 @@ function App() {
     }
   }
 
-  const generate = (draft: string, selected: string, settings: Options) =>
-    action("generate", "POST", { text: draft, voice_id: selected || null, options: settings })
+  const [omniOptions, setOmniOptions] = useState<OmniOptions>(omniDefaults)
+
+  const generate = (draft: string, selected: string, settings: Options | OmniOptions) => {
+    const reference = voices.find(item => item.id === selected)
+    if (usesOmni && reference && !reference.reference_text?.trim()) {
+      setTranscriptPrompt(reference)
+      return
+    }
+    return action("generate", "POST", {
+      text: draft, voice_id: selected || null, options: "num_step" in settings ? options : settings,
+      omni_options: "num_step" in settings ? settings : omniOptions,
+    })
+  }
   const generateParagraph = async (paragraph: Paragraph) => {
     setActiveParagraph(paragraph.key)
     setMessage("")
     try {
       const { id } = await api<Status["generation"]>("generate", "POST", {
-        text: paragraph.text, voice_id: voice || null, options,
+        text: paragraph.text, voice_id: voice || null, options, omni_options: omniOptions,
       })
       if (!id) throw new Error(t("شناسهٔ تولید صدا دریافت نشد.", "The generation ID is missing."))
       let job = (await api<Status>("status")).generation
@@ -324,10 +635,43 @@ function App() {
     setParagraphMode(false)
     setVoice(entry.voice_id && voices.some(item => item.id === entry.voice_id) ? entry.voice_id : "")
     setPreset("")
-    setOptions(entry.options)
+    if ("num_step" in entry.options) setOmniOptions(entry.options)
+    else if ("temperature" in entry.options) setOptions(entry.options)
     setPage("studio")
   }
-  const ready = status?.model.ready && status?.runtime.state === "ready"
+  const activeModel = status?.models.find(model => model.id === status.active_model)
+  const availableModels = status?.models.filter(model => model.usable) ?? []
+  const ready = Boolean(activeModel?.usable)
+  const usesOmni = Boolean(activeModel?.id.startsWith("omnivoice"))
+  const selectedVoice = voices.find(item => item.id === voice)
+  const needsReferenceText = usesOmni && Boolean(voice) && !selectedVoice?.reference_text?.trim()
+  useEffect(() => {
+    if (!needsReferenceText) promptedVoice.current = undefined
+    if (page === "studio" && needsReferenceText && selectedVoice && promptedVoice.current !== selectedVoice.id) {
+      promptedVoice.current = selectedVoice.id
+      setTranscriptPrompt(selectedVoice)
+    }
+  }, [needsReferenceText, page, selectedVoice])
+
+  function insertSpeechTag(tag: string) {
+    const editor = speechEditor.current
+    if (!editor) return
+    const { selectionStart, selectionEnd } = editor
+    const next = text.slice(0, selectionStart) + tag + text.slice(selectionEnd)
+    if (next.length > editorCharacterLimit) {
+      setMessage(t("برای درج تگ، کمی از متن را کوتاه کن.", "Shorten the text to make room for the tag."))
+      return
+    }
+    setMessage("")
+    setText(next)
+    requestAnimationFrame(() => {
+      if (speechEditor.current !== editor) return
+      editor.focus({ preventScroll: true })
+      const caret = selectionStart + tag.length
+      editor.setSelectionRange(caret, caret)
+    })
+  }
+
   const running = status?.generation.state === "running"
   const entry = status?.generation.item
   const audioById = useMemo(() => new Map(history.map(item => [item.id, item])), [history])
@@ -384,6 +728,12 @@ function App() {
           {page === "setup" && <Setup status={status} t={t} action={action} openStudio={() => setPage("studio")} />}
           {page === "dictionary" && <PronunciationPage t={t} />}
           {page === "studio" && <>
+            {usesOmni && transcriptPrompt && <MissingVoiceTranscriptDialog key={transcriptPrompt.id} voice={transcriptPrompt} t={t}
+              onClose={() => setTranscriptPrompt(undefined)} onEdit={() => {
+                setEditing(transcriptPrompt)
+                setTranscriptPrompt(undefined)
+                setPage("voices")
+              }} />}
 
             {!ready && <p className="note">{t("برای تولید صدا، راه‌اندازی را کامل کنید.", "Complete setup to generate speech.")} <Button variant="outline" onClick={() => setPage("setup")}>{t("راه‌اندازی", "Setup")}</Button></p>}
             <div className="studio-grid">
@@ -393,7 +743,7 @@ function App() {
                     <Button variant="ghost" aria-pressed={paragraphMode} onClick={() => setParagraphMode(true)}>{t("نریشن پاراگرافی", "Paragraph narration")}</Button>
                   </div>
                   {paragraphMode && <p id="narration-hint">{t("بین پاراگراف‌ها یک سطر خالی بگذارید. صدای هر پاراگراف را در بخش‌های نریشن بسازید.", "Leave a blank line between paragraphs. Generate each paragraph in the narration sections.")}</p>}
-                  <textarea className="editor" dir="auto" aria-label={t("متن گفتار", "Speech text")} aria-describedby={paragraphMode ? "narration-hint editor-count pronunciation-hint" : "editor-count pronunciation-hint"} aria-invalid={editorOverLimit || undefined} maxLength={editorCharacterLimit} value={text}
+                  <textarea ref={speechEditor} className="editor" dir="auto" aria-label={t("متن گفتار", "Speech text")} aria-describedby={paragraphMode ? "narration-hint editor-count pronunciation-hint" : "editor-count pronunciation-hint"} aria-invalid={editorOverLimit || undefined} maxLength={editorCharacterLimit} value={text}
                     onChange={event => setText(event.target.value)}
                     onSelect={event => setSelectedWord(selectedPronunciationWord(event.currentTarget))}
                     onKeyDown={event => {
@@ -410,11 +760,13 @@ function App() {
                     </Button>
                   </div>}
                   {pronunciationSelection && <PronunciationDialog selection={pronunciationSelection} t={t} onClose={() => setPronunciationSelection("")} />}
+                  {!!activeModel?.speech_tags?.length && <SpeechTags key={activeModel.id} tags={activeModel.speech_tags} t={t} onInsert={insertSpeechTag} />}
                   <div className="spread"><span id="editor-count">{text.length.toLocaleString(pref.language)} / {characterLimitLabel} {t("نویسه", "characters")} · {text.trim().split(/\s+/).filter(Boolean).length.toLocaleString(pref.language)} {t("واژه", "words")}</span><Button variant="ghost" disabled={!text} onClick={() => setText("")}>{t("پاک کردن", "Clear")}</Button></div>
                   {editorOverLimit && <p className="error">{t(`برای تولید صدا، متن را به ${characterLimitLabel} نویسه یا کمتر برسانید.`, `Shorten the text to ${characterLimitLabel} characters or fewer to generate speech.`)}</p>}
                 </Panel>
               <div className="studio-controls">
                 <Panel title={t("تنظیمات صدا", "Voice controls")} icon={<SettingsIcon size={18} />}>
+                  {activeModel && <p>{t("مدل فعال", "Active model")} · <bdi>{activeModel.name}</bdi></p>}
                   <div className="voice-field">
                     <label>
                       {t("صدا", "Voice")}
@@ -434,12 +786,40 @@ function App() {
                     {voice && <audio controls preload="metadata"
                       aria-label={t("پیش‌نمایش صدای مرجع", "Reference voice preview")} src={`/api/voices/${voice}/audio`} />}
                   </div>
-                  <label>{t("پیش‌تنظیم", "Preset")}<Select value={preset} onChange={event => { setPreset(event.target.value); setOptions({ ...defaults, exaggeration: presets.find(item => item[0] === event.target.value)?.[2] ?? defaults.exaggeration }) }}><option value="" disabled>{t("سفارشی", "Custom")}</option>{presets.map(([en, fa]) => <option key={en} value={en}>{t(fa, en)}</option>)}</Select></label>
-                  <AdvancedSettings t={t} options={options}
-                    onChange={next => { setOptions(next); setPreset("") }}
-                    onReset={() => { setOptions(defaults); setPreset("Default") }} />
+                  {usesOmni ? <>
+                    <details className="advanced">
+                      <summary className="advanced-summary">{t("تنظیمات پیشرفته", "Advanced settings")}<DownIcon className="advanced-chevron" size={18} /></summary>
+                      <div className="advanced-content">
+                        <label>{t("گام‌های تولید", "Diffusion steps")}
+                          <input type="range" dir="ltr" min={8} max={64} step={1} value={omniOptions.num_step}
+                            onChange={event => setOmniOptions({ ...omniOptions, num_step: Number(event.target.value) })} />
+                          <output>{omniOptions.num_step}</output>
+                        </label>
+                        <label>{t("سرعت گفتار", "Speaking speed")}
+                          <input type="range" dir="ltr" min={0.5} max={2} step={0.05} value={omniOptions.speed}
+                            onChange={event => setOmniOptions({ ...omniOptions, speed: Number(event.target.value) })} />
+                          <output>{omniOptions.speed}×</output>
+                        </label>
+                        <label>{t("شدت هدایت مدل", "Guidance scale")}
+                          <input type="range" dir="ltr" min={0} max={6} step={0.1} value={omniOptions.guidance_scale}
+                            onChange={event => setOmniOptions({ ...omniOptions, guidance_scale: Number(event.target.value) })} />
+                          <output>{omniOptions.guidance_scale}</output>
+                        </label>
+                        <label>{t("بذر تولید (اختیاری)", "Seed (optional)")}
+                          <input type="number" dir="ltr" min={0} max={4294967295} step={1} value={omniOptions.seed ?? ""}
+                            onChange={event => setOmniOptions({ ...omniOptions, seed: event.target.value ? Math.min(4294967295, Math.max(0, Math.trunc(Number(event.target.value)))) : null })} />
+                        </label>
+                        <Button variant="ghost" onClick={() => setOmniOptions(omniDefaults)}>{t("بازنشانی", "Reset")}</Button>
+                      </div>
+                    </details>
+                  </> : <>
+                    <label>{t("پیش‌تنظیم", "Preset")}<Select value={preset} onChange={event => { setPreset(event.target.value); setOptions({ ...defaults, exaggeration: presets.find(item => item[0] === event.target.value)?.[2] ?? defaults.exaggeration }) }}><option value="" disabled>{t("سفارشی", "Custom")}</option>{presets.map(([en, fa]) => <option key={en} value={en}>{t(fa, en)}</option>)}</Select></label>
+                    <AdvancedSettings t={t} options={options}
+                      onChange={next => { setOptions(next); setPreset("") }}
+                      onReset={() => { setOptions(defaults); setPreset("Default") }} />
+                  </>}
                   {running ? <Button className="w-full generate-action" variant="outline" onClick={() => action("generate/cancel")}>{t("لغو تولید", "Cancel generation")}</Button> :
-                    !paragraphMode && <Button className="w-full generate-action" disabled={!ready || !text.trim() || editorOverLimit || Boolean(activeParagraph)} onClick={() => generate(text, voice, options)}><MusicIcon size={16} />{t("تولید صدا", "Generate speech")}</Button>}
+                    !paragraphMode && <Button className="w-full generate-action" disabled={!ready || needsReferenceText || !text.trim() || editorOverLimit || Boolean(activeParagraph)} onClick={() => generate(text, voice, options)}><MusicIcon size={16} />{t("تولید صدا", "Generate speech")}</Button>}
                 </Panel>
                 <Panel title={t("راهنمای ثبت تلفظ", "Pronunciation help")} icon={<HelpIcon size={18} />}>
                   <p id="pronunciation-hint" className="pronunciation-hint">
@@ -451,7 +831,7 @@ function App() {
               </div>
               <Panel className="output-panel" title={paragraphMode ? t("بخش‌های نریشن", "Narration sections") : t("خروجی صدا", "Audio output")} icon={<MusicIcon size={18} />}>
                   {paragraphMode ? <NarrationOutput paragraphs={paragraphs} clips={clips} active={activeParagraph} t={t}
-                    busy={running || Boolean(activeParagraph)} canGenerate={Boolean(ready) && !editorOverLimit} exporting={exportingNarration} language={pref.language}
+                    busy={running || Boolean(activeParagraph)} canGenerate={Boolean(ready) && !needsReferenceText && !editorOverLimit} exporting={exportingNarration} language={pref.language}
                     downloadUrl={downloadUrl} downloadLink={narrationDownloadLink} exportError={narrationExportError}
                     onGenerate={generateParagraph} onExport={() => downloadNarration(clipIds)} /> :
                     running ? <div role="status">
@@ -467,21 +847,28 @@ function App() {
             </div>
           </>}
           {page === "voices" && <>
-            {addingVoice && <ReferenceVoiceDialog t={t} language={pref.language} runtimeReady={status.runtime.state === "ready"}
+            {addingVoice && <ReferenceVoiceDialog t={t} language={pref.language} runtimeReady={ready || status.runtime.state === "ready"}
               onClose={() => setAddingVoice(false)} onSave={saved => setVoices(current => [saved, ...current.filter(item => item.id !== saved.id)])} />}
             <div className="stack">
               {voices.length === 0 && <div className="empty-state"><VoiceIcon size={24} /><p>{t("هنوز صدایی ذخیره نشده است.", "No voices saved yet.")}</p></div>}
               {voices.map(item => <Panel key={item.id} className="saved-voice-panel" title={item.name}>
-                {editing?.id === item.id ? <form className="stack" onSubmit={async event => { event.preventDefault(); if (await action(`voices/${item.id}`, "PUT", { name: editing.name, description: editing.description })) setEditing(undefined) }}>
-                  <label>{t("نام صدا", "Voice name")}<input value={editing.name} onChange={event => setEditing({ ...editing, name: event.target.value })} required maxLength={80} /></label>
-                  <label>{t("توضیحات", "Description")}<input value={editing.description} onChange={event => setEditing({ ...editing, description: event.target.value })} maxLength={400} /></label>
-                  <div className="row"><Button type="submit">{t("ذخیره", "Save")}</Button><Button variant="ghost" onClick={() => setEditing(undefined)}>{t("لغو", "Cancel")}</Button></div>
+                {editing?.id === item.id ? <form onSubmit={event => {
+                  event.preventDefault()
+                  void saveVoiceEdit(editing)
+                }}>
+                  <fieldset className="stack" disabled={savingVoiceEdit}>
+                    <label>{t("نام صدا", "Voice name")}<input value={editing.name} onChange={event => setEditing({ ...editing, name: event.target.value })} required maxLength={80} /></label>
+                    <label>{t("توضیحات", "Description")}<input value={editing.description} onChange={event => setEditing({ ...editing, description: event.target.value })} maxLength={400} /></label>
+                    <ReferenceTranscriptField t={t} value={editing.reference_text ?? ""}
+                      onChange={reference_text => setEditing({ ...editing, reference_text })} />
+                    <div className="row"><Button type="submit">{t("ذخیره", "Save")}</Button><Button variant="ghost" onClick={() => setEditing(undefined)}>{t("لغو", "Cancel")}</Button></div>
+                  </fieldset>
                 </form> : item.description && <p>{item.description}</p>}
                 <audio controls preload="none" src={`/api/voices/${item.id}/audio`}
                   aria-label={t(`پخش صدای ${item.name}`, `Play ${item.name}`)} />
                 <div className="row">
-                  <Button variant="outline" onClick={() => { setVoice(item.id); setPage("studio") }}>{t("استفاده در استودیو", "Use in Studio")}</Button>
-                  <Button variant="ghost" onClick={() => setEditing(item)}>{t("ویرایش", "Edit")}</Button>
+                  <Button variant="outline" onClick={() => { promptedVoice.current = undefined; setVoice(item.id); setPage("studio") }}>{t("استفاده در استودیو", "Use in Studio")}</Button>
+                  <Button variant="ghost" disabled={savingVoiceEdit || editing?.id === item.id} onClick={() => setEditing(item)}>{t("ویرایش", "Edit")}</Button>
                   <Button variant="ghost" onClick={async () => { if (confirm(t("این صدا حذف شود؟", "Delete this voice?")) && await action(`voices/${item.id}`, "DELETE") && voice === item.id) setVoice("") }}>{t("حذف", "Delete")}</Button>
                 </div>
               </Panel>)}
@@ -493,8 +880,8 @@ function App() {
             <div className="stack">
               {!filtered.length && <div className="empty-state"><HistoryIcon size={24} /><p>{query ? t("نتیجه‌ای پیدا نشد.", "No matching results.") : t("هنوز خروجی‌ای ذخیره نشده است.", "No generated audio yet.")}</p></div>}
               {filtered.map(item => <Panel key={item.id} title={item.voice || t("صدای پیش‌فرض", "Default voice")}>
-                <p>{new Date(item.created).toLocaleString(pref.language)} · {item.elapsed.toFixed(1)} s · V{item.model}</p>
-                <details><summary>{t("متن و تنظیمات", "Text and settings")}</summary><p dir="auto" className="original">{item.text}</p><pre dir="ltr">{JSON.stringify(item.options, null, 2)}</pre></details>
+                <p>{new Date(item.created).toLocaleString(pref.language)} · {item.elapsed.toFixed(1)} s · <bdi>{item.model_id?.startsWith("omnivoice") ? `OmniVoice ${item.model}` : item.model_id?.startsWith("fish-s2-pro") ? `Fish Audio ${item.model}` : `Chatterbox V${item.model}`}</bdi></p>
+                <details><summary>{t("متن و تنظیمات", "Text and settings")}</summary><p dir="auto" className="original">{item.text}</p><pre dir="ltr">{JSON.stringify(item.model_id?.startsWith("fish-s2-pro") ? { seed: item.options.seed } : item.options, null, 2)}</pre></details>
                 <AudioOutput entry={item} t={t} />
                 <div className="row"><Button variant="outline" onClick={() => reuse(item)}>{t("باز کردن در استودیو", "Reuse in Studio")}</Button>
                   <Button variant="outline" disabled={!ready || running || Boolean(item.voice_id && !voices.some(saved => saved.id === item.voice_id))} onClick={() => { reuse(item); void generate(item.text, item.voice_id ?? "", item.options) }}>{t("تولید دوباره", "Regenerate")}</Button>
@@ -506,14 +893,32 @@ function App() {
 
             <div className="stack settings-panels">
               <Panel title={t("ظاهر و زبان", "Appearance and language")} icon={<GlobeIcon size={18} />}>
-                <label>{t("زبان", "Language")}<Select value={pref.language} onChange={event => action("preferences", "PUT", { ...pref, language: event.target.value })}><option value="fa">فارسی</option><option value="en">English</option></Select></label>
-                <label>{t("پوسته", "Theme")}<Select value={pref.theme} onChange={event => action("preferences", "PUT", { ...pref, theme: event.target.value })}><option value="system">{t("سیستم", "System")}</option><option value="light">{t("روشن", "Light")}</option><option value="dark">{t("تیره", "Dark")}</option></Select></label>
+                <label>{t("زبان", "Language")}<Select value={pref.language} onChange={event => action("preferences", "PUT", { theme, device, language: event.target.value })}><option value="fa">فارسی</option><option value="en">English</option></Select></label>
+                <label>{t("پوسته", "Theme")}<Select value={pref.theme} onChange={event => action("preferences", "PUT", { language, device, theme: event.target.value })}><option value="system">{t("سیستم", "System")}</option><option value="light">{t("روشن", "Light")}</option><option value="dark">{t("تیره", "Dark")}</option></Select></label>
               </Panel>
               <Panel title={t("مدل و پردازش", "Model and processing")} icon={<ChipIcon size={18} />}>
-                <p dir="ltr">Chatterbox Persian Expressive V{status.model.version}</p>
-                <label>{t("دستگاه پردازش", "Processing device")}<Select value={pref.device} onChange={event => action("preferences", "PUT", { ...pref, device: event.target.value })}><option value="auto">{t("خودکار", "Auto")}</option>{[...new Set([...status.runtime.devices, pref.device])].filter(item => item !== "auto").map(item => <option key={item} value={item}>{item.toUpperCase()}</option>)}</Select></label>
-                <p>{t("دستگاه فعال", "Active device")} · {status.active_device?.toUpperCase() ?? "—"}</p>
-                <div className="row"><Button variant="outline" onClick={() => setPage("setup")}>{t("مدیریت راه‌اندازی", "Manage setup")}</Button><Button variant="outline" disabled={running} onClick={() => action("model/unload")}>{t("آزادسازی مدل از حافظه", "Unload model")}</Button></div>
+                <label>{t("مدل گفتار", "Speech model")}
+                  <Select value={status.active_model ?? ""} disabled={availableModels.length < 2}
+                    onChange={event => action("preferences", "PUT", { language, theme, device, model_id: event.target.value as ModelId })}>
+                    {!status.active_model && <option value="">{t("مدلی نصب نشده است", "No model installed")}</option>}
+                    {availableModels.map(model => <option key={model.id} value={model.id}>{modelLabel(model, status, t)}</option>)}
+                  </Select>
+                </label>
+                {activeModel && (() => {
+                  const devices = usesOmni
+                    ? [activeModel.processing_device ?? "cpu"]
+                    : status.runtime.devices.filter(item => item !== "auto")
+                  const label = t("دستگاه پردازش", "Processing device")
+                  if (devices.length === 0) return null
+                  if (devices.length === 1) return <p>{label} · <bdi>{devices[0].toUpperCase()}</bdi></p>
+                  return <label>{label}
+                    <Select value={devices.includes(device) ? device : "auto"}
+                      onChange={event => action("preferences", "PUT", { language, theme, device: event.target.value })}>
+                      <option value="auto">{t("خودکار", "Auto")}</option>
+                      {devices.map(item => <option key={item} value={item}>{item.toUpperCase()}</option>)}
+                    </Select>
+                  </label>
+                })()}
               </Panel>
               <Panel title={t("سازنده", "Creator")} icon={<VoiceIcon size={18} />}>
                 <div className="row spread">
@@ -526,7 +931,9 @@ function App() {
               <Panel title={t("داده‌ها و برنامه", "Data and application")} icon={<DatabaseIcon size={18} />}>
                 <p className="path" dir="ltr">{status.data}</p>
                 <p>{t("واجین – استودیوی هوشمند گفتار فارسی", "Vajin – Persian AI Voice Studio")} · <bdi>{status.version}</bdi></p>
-                <div className="row"><a href="https://huggingface.co/ramin-mahmoodi/Chatterbox-Persian-Expressive" target="_blank" rel="noreferrer">{t("منبع و مجوز مدل", "Model source and license")}</a><StopServerButton terminal={canOpenTerminal ? restartTerminal : undefined} onStop={setStopped} t={t} /></div>
+                <div className="row application-actions" dir="ltr"><a dir="auto" href={usesOmni ? activeModel?.source_url ?? "https://huggingface.co/k2-fsa/OmniVoice" : "https://huggingface.co/ramin-mahmoodi/Chatterbox-Persian-Expressive"} target="_blank" rel="noreferrer">{t("منبع و مجوز مدل", "Model source and license")}</a>
+                  <div dir={language === "fa" ? "rtl" : "ltr"}><StopServerButton terminal={canOpenTerminal ? restartTerminal : undefined} onStop={setStopped} t={t} /></div>
+                </div>
               </Panel>
             </div>
           </>}
