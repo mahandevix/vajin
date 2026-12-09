@@ -8,19 +8,20 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from threading import Lock
 from urllib.request import urlopen
 
 from .hardware import GIB
 from .models import Cancelled, Provisioner
+from .omnivoice_worker import MLX_REVISION, MLX_RUNTIME_URL
 
 OFFICIAL = "k2-fsa/OmniVoice"
 ONNX = "moonbox-dev/OmniVoice-ONNX"
 OFFICIAL_REV = "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"
 ONNX_REV = "9a2572a58d2b6856f546fee0bc1bd489dc788ca3"
-MLX_RUNTIME = (
-    "omnivoice[mlx] @ https://github.com/ailuntx/OmniVoice-MLX/archive/"
-    "21de4138cc8fc0ef88fad2d8e755973ee1982b97.tar.gz"
-)
+MLX_RUNTIME = f"omnivoice[mlx] @ {MLX_RUNTIME_URL}"
+MLX_SETUP_LOCK = Lock()
+OMNI_WORKER = Path(__file__).with_name("omnivoice_worker.py")
 MLX_SOURCES = {
     "omnivoice-mlx-fp32": ("fp32", "fa8289b8518cf6e227e7eabbd8b23ada125779c4", "float32"),
     "omnivoice-mlx-bf16": ("bfloat16", "6119f7072580cc30c3cbdf496269216b03ad9742", "bfloat16"),
@@ -133,7 +134,10 @@ class OmniProvisioner(Provisioner):
             self.runtime = "mlx"
         self.environment = runtimes / self.runtime
         self.python = self.environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        self.runtime_marker = self.environment / ".vajin-omnivoice-v1"
+        self.legacy_runtime_marker = self.environment / ".vajin-omnivoice-v1"
+        self.runtime_marker = self.legacy_runtime_marker
+        if self.runtime == "mlx":
+            self.runtime_marker = self.environment / f".vajin-omnivoice-mlx-v2-{MLX_REVISION}"
         machine = platform.machine().lower()
         system = platform.system()
         self.supported = system in {"Darwin", "Linux", "Windows"} and machine in {"x86_64", "amd64", "arm64", "aarch64"}
@@ -246,8 +250,24 @@ class OmniProvisioner(Provisioner):
                     raise RuntimeError(logs.read().decode(errors="replace").strip() or "OmniVoice runtime setup failed.")
 
     def prepare_files(self):
+        if self.runtime == "mlx":
+            # All MLX model variants use the same environment and readiness marker.
+            with MLX_SETUP_LOCK:
+                if self.cancel.is_set():
+                    raise Cancelled
+                if self.runtime_ready():
+                    return
+                if self.python.is_file() and self.legacy_runtime_marker.is_file():
+                    self._prepare_mlx_runtime()
+                    return
+                if self.job["state"] == "install":
+                    self._install_runtime()
+            return
         if self.job["state"] != "install" or self.runtime_ready():
             return
+        self._install_runtime()
+
+    def _install_runtime(self):
         self.job = {"state": "install", "phase": "runtime"}
         self.run_setup([sys.executable, "-m", "venv", str(self.environment)])
         pip = [str(self.python), "-m", "pip", "install", "--disable-pip-version-check"]
@@ -261,12 +281,15 @@ class OmniProvisioner(Provisioner):
             package = [MLX_RUNTIME, "mlx==0.32.5"] if self.runtime == "mlx" else ["omnivoice==0.2.1"]
             self.run_setup([*pip, *package, "soundfile==0.13.1"])
         if self.runtime == "mlx":
-            self.run_setup([str(self.python), "-I", "-B", "-c",
-                            "import mlx.core as mx; from omnivoice.mlx import OmniVoiceMLX; "
-                            "mx.eval(mx.ones(1, stream=mx.gpu))"])
+            self._prepare_mlx_runtime()
+        else:
+            self.runtime_marker.touch()
+
+    def _prepare_mlx_runtime(self):
+        self.run_setup([str(self.python), "-I", "-B", str(OMNI_WORKER), "--prepare-mlx"])
         self.runtime_marker.touch()
 
     def command(self, request, output):
-        return [str(self.python), "-I", "-B", str(Path(__file__).with_name("omnivoice_worker.py")),
+        return [str(self.python), "-I", "-B", str(OMNI_WORKER),
                 str(self.path), self.runtime, self.device, str(request), str(output),
                 *([self.mlx_dtype] if self.mlx_dtype else [])]

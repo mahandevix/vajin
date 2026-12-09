@@ -1,8 +1,55 @@
 """Spawned only for OmniVoice inference, with the selected isolated runtime."""
+import hashlib
 import json
 import os
 import sys
+import tempfile
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
+
+
+MLX_REVISION = "21de4138cc8fc0ef88fad2d8e755973ee1982b97"
+MLX_RUNTIME_URL = f"https://github.com/ailuntx/OmniVoice-MLX/archive/{MLX_REVISION}.tar.gz"
+MLX_OMNIVOICE_VERSION = "0.1.5"
+MLX_SOURCE_SHA256 = "b6ddc2ed18898c46e08b270fda9d37223b45bae7dfe043f7364eac60f1d037c7"
+
+
+def prepare_mlx_reference_support():
+    error_message = "Cannot prepare OmniVoice MLX reference audio"
+    try:
+        package = distribution("omnivoice")
+        origin = json.loads(package.read_text("direct_url.json") or "null")
+        if (package.version != MLX_OMNIVOICE_VERSION or not isinstance(origin, dict)
+                or origin.get("url") != MLX_RUNTIME_URL):
+            raise ValueError(f"expected OmniVoice {MLX_OMNIVOICE_VERSION} at {MLX_REVISION[:8]}, "
+                             f"found {package.version} with a different version or source")
+        source = Path(package.locate_file("omnivoice/mlx/omnivoice.py")).resolve()
+        if not source.is_relative_to(Path(sys.prefix).resolve()):
+            raise ValueError("the OmniVoice source is outside the isolated runtime")
+        installed = source.read_bytes()
+        old = b"            cond_audio_start_idx -= ref_audio_tokens.size(-1)\n"
+        fixed = b"            cond_audio_start_idx -= ref_audio_tokens.shape[-1]\n"
+        original = installed.replace(fixed, old, 1)
+        if original.count(old) != 1 or hashlib.sha256(original).hexdigest() != MLX_SOURCE_SHA256:
+            raise ValueError("the installed OmniVoice MLX source differs from the supported revision")
+        if installed != original:
+            return  # The exact fix is already installed.
+
+        # Chunked MLX generation can pass a NumPy array here. Both arrays and
+        # PyTorch tensors expose the frame count as the last shape dimension.
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=source.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(original.replace(old, fixed, 1))
+            temporary.chmod(source.stat().st_mode & 0o777)
+            temporary.replace(source)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    except (PackageNotFoundError, OSError, ValueError) as error:
+        raise RuntimeError(f"{error_message}: {error}. Restore the pinned MLX runtime dependencies and retry. "
+                           "Downloaded model files can be reused.") from error
 
 
 def synthesize(folder, runtime, device, request, mlx_dtype=None):
@@ -71,7 +118,17 @@ def benchmark_memory(runtime):
 
 
 def main():
+    if sys.argv[1:] == ["--prepare-mlx"]:
+        prepare_mlx_reference_support()
+        import mlx.core as mx
+        from omnivoice.mlx import OmniVoiceMLX  # Check that the isolated package imports.
+
+        mx.eval(mx.ones(1, stream=mx.gpu))
+        return
+
     folder, runtime, device, request, output, *runtime_options = sys.argv[1:]
+    if runtime == "mlx":
+        prepare_mlx_reference_support()
     body = json.loads(Path(request).read_text(encoding="utf-8"))
     audio, rate = synthesize(Path(folder), runtime, device, body, *runtime_options)
     import numpy as np
