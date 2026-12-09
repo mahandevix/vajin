@@ -17,8 +17,8 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.hardware import GIB
 from backend.jobs import Generator
-from backend.omnivoice import PACKAGES, SPEECH_TAGS, SYSTEM_DISK_RESERVE, OmniProvisioner, preserve_speech_tags, recommended_package
-from backend.omnivoice_worker import synthesize
+from backend.omnivoice import MLX_SOURCES, PACKAGES, SPEECH_TAGS, SYSTEM_DISK_RESERVE, OmniProvisioner, preserve_speech_tags, recommended_package
+from backend.omnivoice_worker import MLX_OMNIVOICE_VERSION, MLX_RUNTIME_URL, prepare_mlx_reference_support, synthesize
 from backend.storage import Storage
 
 LIGHT = "omnivoice-onnx-int4"
@@ -257,6 +257,8 @@ class OmniVoiceTests(unittest.TestCase):
             light.job = {"state": "install"}
             light.prepare_files()
         self.assertTrue(any("OmniVoice-MLX/archive/" in arg for call in run.call_args_list for arg in call.args[0]))
+        self.assertEqual(run.call_args.args[0][-2:], [str(Path(__file__).resolve().parents[1] / "backend"
+                                                        / "omnivoice_worker.py"), "--prepare-mlx"])
         (light.path / "model.safetensors").touch()
         (full.path / "model.safetensors").touch()
         response = self.client.delete(f"/api/models/{MLX}?confirmed=true", headers=self.headers)
@@ -265,6 +267,89 @@ class OmniVoiceTests(unittest.TestCase):
         self.assertTrue((full.path / "model.safetensors").exists())
         self.assertTrue(light.runtime_marker.exists())
         self.network.assert_not_called()
+
+    def test_existing_mlx_runtime_migrates_once_for_all_variants_without_transfers(self):
+        runtimes = self.root / "runtimes"
+        variants = [OmniProvisioner(self.root / model_id, model_id, runtimes) for model_id in MLX_SOURCES]
+        first = variants[0]
+        first.python.parent.mkdir(parents=True)
+        first.python.touch()
+        first.legacy_runtime_marker.touch()
+        self.assertFalse(first.runtime_ready())
+        for variant in variants:
+            (variant.path / "model.safetensors").write_bytes(b"existing weights")
+
+        with (
+            patch.object(OmniProvisioner, "run_setup", side_effect=[RuntimeError("MLX probe failed"), None]) as setup,
+            patch.object(OmniProvisioner, "_download", side_effect=AssertionError("model downloaded")),
+        ):
+            first.start("validate")
+            first.worker.join(timeout=5)
+            self.assertEqual(first.job, {"state": "error", "error": "MLX probe failed"})
+            self.assertFalse(first.runtime_marker.exists())
+            self.assertTrue(first.legacy_runtime_marker.exists())
+            for variant in variants:
+                variant.start("validate")
+            for variant in variants:
+                variant.worker.join(timeout=5)
+                self.assertEqual(variant.job, {"state": "done"})
+                self.assertTrue(variant.runtime_ready())
+                self.assertEqual(variant.runtime_marker, first.runtime_marker)
+                self.assertEqual((variant.path / "model.safetensors").read_bytes(), b"existing weights")
+        self.assertEqual(len(setup.call_args_list), 2)
+        for call in setup.call_args_list:
+            self.assertEqual(call.args[0][-1], "--prepare-mlx")
+        self.network.assert_not_called()
+
+    def test_mlx_patch_is_scoped_and_handles_short_and_long_reference_tokens(self):
+        import numpy as np
+
+        source = self.root / "omnivoice.py"
+        original = b"""class OmniVoiceMLX:
+    def _prepare_inference_inputs(self, ref_audio_tokens, cond_audio_start_idx):
+        if ref_audio_tokens is not None:
+            cond_audio_start_idx -= ref_audio_tokens.size(-1)
+        return cond_audio_start_idx
+
+    def unrelated(self, ref_audio_tokens):
+        return ref_audio_tokens.size(-1)
+"""
+        source.write_bytes(original)
+        package = Mock(version=MLX_OMNIVOICE_VERSION)
+        package.locate_file.return_value = source
+        package.read_text.return_value = json.dumps({"url": MLX_RUNTIME_URL})
+        with (
+            patch("backend.omnivoice_worker.distribution", return_value=package),
+            patch("backend.omnivoice_worker.MLX_SOURCE_SHA256", hashlib.sha256(original).hexdigest()),
+            patch.object(sys, "prefix", str(self.root)),
+        ):
+            prepare_mlx_reference_support()
+            patched = source.read_bytes()
+            self.assertEqual(patched, original.replace(b".size(-1)", b".shape[-1]", 1))
+            os.utime(source, ns=(1, 1))
+            timestamp = source.stat().st_mtime_ns
+            prepare_mlx_reference_support()
+            self.assertEqual(source.stat().st_mtime_ns, timestamp)
+
+            for version, url, code in (
+                ("0.1.6", MLX_RUNTIME_URL, original),
+                (MLX_OMNIVOICE_VERSION, "https://example.test/other.tar.gz", original),
+                (MLX_OMNIVOICE_VERSION, MLX_RUNTIME_URL, original + b"\n# Unexpected change\n"),
+            ):
+                with self.subTest(version=version, url=url, source=code[-24:]):
+                    package.version = version
+                    package.read_text.return_value = json.dumps({"url": url})
+                    source.write_bytes(code)
+                    with self.assertRaisesRegex(RuntimeError, "Cannot prepare OmniVoice MLX reference audio"):
+                        prepare_mlx_reference_support()
+                    self.assertEqual(source.read_bytes(), code)
+
+        namespace = {}
+        exec(patched, namespace)
+        prepare_inputs = namespace["OmniVoiceMLX"]()._prepare_inference_inputs
+        self.assertEqual(prepare_inputs(None, 800), 800)
+        self.assertEqual(prepare_inputs(SimpleNamespace(shape=(8, 12)), 800), 788)
+        self.assertEqual(prepare_inputs(np.zeros((8, 625)), 800), 175)
 
     def test_mlx_worker_forwards_farsi_reference_controls_and_seed(self):
         from numpy import random
