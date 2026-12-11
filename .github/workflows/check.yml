@@ -56,13 +56,13 @@ jobs:
         env:
           PYTHONPATH: .
         run: python tests/windows_sfx_smoke.py
-      - run: python scripts/package.py Vajin-v0.3.1.zip > SHA256SUMS.txt
+      - run: python scripts/package.py Vajin-v0.5.0.zip > SHA256SUMS.txt
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: vajin-${{ matrix.name }}
           path: |
-            Vajin-v0.3.1.zip
+            Vajin-v0.5.0.zip
             SHA256SUMS.txt
   windows-release:
     if: ${{ inputs.windows_release }}
