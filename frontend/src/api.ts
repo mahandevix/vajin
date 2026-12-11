@@ -1,4 +1,4 @@
-export type Page = "setup" | "studio" | "voices" | "dictionary" | "history" | "settings"
+export type Page = "setup" | "studio" | "sfx" | "voices" | "dictionary" | "history" | "settings"
 export type ModelId = "chatterbox" | "omnivoice" | "omnivoice-onnx-int4" | "omnivoice-onnx-int8" | "omnivoice-onnx-fp16"
   | `omnivoice-mlx-${"int4" | "int8" | "bf16" | "fp32"}`
 export type OmniOptions = { num_step: number; speed: number; guidance_scale: number; seed: number | null }
@@ -20,6 +20,18 @@ export type SpeechModel = {
   download_progress?: { saved: number; total: number }
   job: { state: string; error?: string; file?: string; phase?: string; speed?: number }
 }
+export type SfxModelId = "sa3-mlx" | "sa3-cpu"
+export type SfxModel = {
+  id: SfxModelId; name: string; engine: string; supported: boolean; ready: boolean; installed: boolean; engine_installed: boolean
+  max_seconds: number; license_url: string; download_bytes: number; required_bytes: number; free_bytes: number
+  download_progress: { saved: number; total: number }
+  job: { state: string; phase?: string; file?: string; error?: string; speed?: number }
+}
+export type SfxOutput = { id: string; model_id?: SfxModelId; prompt: string; duration: number; seed: number; elapsed: number }
+export type SfxJob = {
+  id?: string; state: "idle" | "running" | "completed" | "cancelled" | "failed"
+  error?: string; output?: SfxOutput
+}
 export type Status = {
   token: string; platform: string; python: string; data: string; version: string
   startup_page: "setup" | "studio" | null
@@ -28,6 +40,10 @@ export type Status = {
     estimate: { download_mb: [number, number]; workspace_gb: number; python_installer_mb: number } | null
   }
   active_device: string | null; preferences: Prefs
+  sfx: {
+    models: SfxModel[]; selected_model: SfxModelId | null; recommended_model: SfxModelId | null
+    job: SfxJob; latest_output?: SfxOutput | null
+  }
   runtime: { state: string; devices: string[]; error?: string }
   models: SpeechModel[]
   active_model: ModelId | null

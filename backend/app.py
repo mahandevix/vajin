@@ -23,6 +23,7 @@ from .models import Provisioner
 from .omnivoice import PACKAGES, SPEECH_TAGS, OmniProvisioner, preserve_speech_tags, recommended_package
 from .pronunciation import WORD, apply_pronunciations, word_key
 from .runtime import Runtime, installation_details
+from .sfx import SfxStudio, sfx_router
 from .storage import Storage, data_directory
 from .version import APP_VERSION
 
@@ -132,6 +133,7 @@ def create_app(request_shutdown=None):
                      for key in PACKAGES}
     provisioners = {CHATTERBOX_ID: model, **omni_variants}
     generator = Generator(model, pending, omni_variants)
+    sfx = SfxStudio(pending.path / "sfx", generator)
     runtime = Runtime()
     runtime_installation = installation_details()
     hardware = detect_hardware()
@@ -143,13 +145,19 @@ def create_app(request_shutdown=None):
             if variant.supported:
                 variant.start("validate")
         runtime.start()
+        for variant in sfx.models.values():
+            if variant.supported:
+                variant.start("validate")
         yield
+        sfx.shutdown()
         model.cancel.set()
         for variant in omni_variants.values():
             variant.cancel.set()
         generator.stop()
 
     app = FastAPI(title="Vajin – Persian AI Voice Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
+
+    app.include_router(sfx_router(sfx))
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -254,6 +262,7 @@ def create_app(request_shutdown=None):
                 "hardware": current_hardware, "recommended_model": recommended,
                 "startup_page": startup_page, "runtime_installation": runtime_installation,
                 "generation": generator.job, "active_device": generator.device,
+                "sfx": sfx.status(current_hardware),
                 "preferences": preferences(), "platform": f"{platform.system()} {platform.machine()}",
                 "python": platform.python_version(), "data": str(pending.path), "version": app.version}
 
@@ -345,6 +354,8 @@ def create_app(request_shutdown=None):
 
     def start_generation(job, check=False, model_id=None, omni_options=None, reference_text=None):
         with generator.lock:
+            if sfx.busy:
+                raise HTTPException(409, "Wait for sound effect generation to finish.")
             models = speech_models()
             model_id = model_id or active_speech_model(models)
             selected = next((item for item in models if item["id"] == model_id), None)
