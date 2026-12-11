@@ -18,6 +18,7 @@ const presets = [
 ] as const
 const pages = [
   ["studio", "استودیو", "Studio", EditorIcon],
+  ["sfx", "افکت صوتی", "Sound Effects", MusicIcon],
   ["voices", "صداها", "Voices", VoiceIcon],
   ["dictionary", "واژه‌نامه", "Dictionary", BookIcon],
   ["history", "تاریخچه", "History", HistoryIcon],
@@ -258,6 +259,7 @@ function ModelSetup({ model, status, t, action, chooseVariant, removeVariant }: 
       : model.supported && <span className="model-badge">{busy ? t("در حال آماده‌سازی…", "Preparing…") : t("نیاز به نصب", "Installation required")}</span>}
     {status.active_model === model.id && <span className="model-badge">{t("مدل فعال", "Active model")}</span>}
   </div>}>
+    <p>{omni ? t("مدل تبدیل متن به گفتار و بازآفرینی صدای مرجع؛ برای نریشن و دیالوگ.", "Text-to-speech and reference voice cloning for narration and dialogue.") : t("مدل گفتار فارسی با کنترل لحن و بازآفرینی صدای مرجع؛ برای نریشن و دیالوگ.", "Expressive Persian text-to-speech with reference voice cloning for narration and dialogue.")}</p>
     {chooseVariant && <div className="row spread">
       <span>{t("موتور و مدل", "Engine and model")} · <bdi>{omniEngines[omniEngine(model)]} / {omniVersion(model)}</bdi>
         {status.recommended_model === model.id && <> · {t("پیشنهادی", "Recommended")}</>}
@@ -366,6 +368,29 @@ function ModelSetup({ model, status, t, action, chooseVariant, removeVariant }: 
   </Panel>
 }
 
+function SfxModelCards({ t }: { t: Translate }) {
+  const candidates = [
+    { name: "Stable Audio 3 Small SFX", url: "https://huggingface.co/stabilityai/stable-audio-3-small-sfx", description: t("مدل اصلی پیشنهادی برای ساخت افکت اشیا، حرکت، طبیعت و صداهای محیطی؛ مسیر آزمایشی MLX روی مک.", "Primary candidate for object, movement, nature and ambient sound effects; experimental MLX path on Mac.") },
+    { name: "Stable Audio Open Small", url: "https://huggingface.co/stabilityai/stable-audio-open-small", description: t("مدل جایگزین سبک‌تر برای تولید افکت‌های کوتاه؛ سازگاری و کیفیت هنوز در واجین تأیید نشده است.", "Lighter alternative for short sound effects; compatibility and quality are not yet verified in Vajin.") },
+  ]
+  return <>{candidates.map(model => <Panel key={model.name} title={model.name} headingActions={<span className="model-badge">{t("در حال توسعه", "In development")}</span>}>
+    <p>{model.description}</p>
+    <p>{t("نصب اختیاری است. دانلود و تولید پس از اعتبارسنجی موتور و مجوز فعال می‌شوند.", "Installation is optional. Download and generation will be enabled after runtime and license validation.")}</p>
+    <div className="row">
+      <Button disabled><DownloadIcon size={16} />{t("دانلود مدل", "Download model")}</Button>
+      <a href={model.url} target="_blank" rel="noreferrer">{t("منبع و مجوز", "Source and license")}</a>
+    </div>
+  </Panel>)}</>
+}
+
+function SfxStudio({ t, openSetup }: { t: Translate; openSetup: () => void }) {
+  return <Panel title={t("استودیوی افکت صوتی", "Sound effects studio")} icon={<MusicIcon size={18} />}>
+    <p>{t("افکت‌های صوتی و صداهای محیطی بساز؛ مانند قدم زدن، باران، ترافیک و تعامل با اشیا. این بخش مستقل از تولید گفتار است و موسیقی تولید نمی‌کند.", "Create sound effects and ambience, such as footsteps, rain, traffic and object interactions. This studio is separate from speech generation and does not generate music.")}</p>
+    <p role="status">{t("تولید افکت صوتی تا تأیید موتور روی سخت‌افزار هدف در دسترس نیست.", "Sound generation is unavailable until an engine is verified on the target hardware.")}</p>
+    <div className="row"><Button variant="outline" onClick={openSetup}>{t("مدیریت مدل‌ها", "Manage models")}</Button></div>
+  </Panel>
+}
+
 function Setup({ status, t, action, openStudio }: { status: Status; t: Translate; action: Action; openStudio: () => void }) {
   const [selectedOmni, setSelectedOmni] = useState<ModelId>()
   const [omniDialog, setOmniDialog] = useState<"choose" | "remove">()
@@ -376,12 +401,15 @@ function Setup({ status, t, action, openStudio }: { status: Status; t: Translate
   const omni = findOmni(selectedOmni) ?? findOmni(status.active_model) ?? findOmni(status.recommended_model) ?? variants[0]
   return <div className="setup">
     <div className="row spread">
-      <p>{t("برای شروع، نصب یک مدل گفتار کافی است.", "Install one speech model to get started.")}</p>
+      <p>{t("مدل موردنیاز خود را نصب کن. برای گفتار یک مدل کافی است؛ مدل‌های افکت صوتی اختیاری و مستقل هستند.", "Install the model you need. One model is enough for speech; sound effect models are optional and independent.")}</p>
       {status.active_model && <Button onClick={openStudio}>{t("ورود به استودیو", "Open Studio")}</Button>}
     </div>
+    <h2>{t("مدل‌های گفتار", "Speech models")}</h2>
     {chatterbox && <ModelSetup model={chatterbox} status={status} t={t} action={action} />}
     {omni && <ModelSetup key={omni.id} model={omni} status={status} t={t} action={action}
       chooseVariant={() => setOmniDialog("choose")} removeVariant={installed.length ? () => setOmniDialog("remove") : undefined} />}
+    <h2 id="sfx-models">{t("مدل‌های افکت صوتی", "Sound effect models")}</h2>
+    <SfxModelCards t={t} />
     {omni && omniDialog && <OmniVariantDialog variants={omniDialog === "remove" ? installed : variants}
       current={omni} status={status} t={t} action={action} mode={omniDialog}
       onChoose={id => { setSelectedOmni(id); setOmniDialog(undefined) }} close={() => setOmniDialog(undefined)} />}
@@ -687,7 +715,8 @@ function App() {
   const currentPage = pages.find(item => item[0] === page)
   const description = {
     studio: t("متن فارسی را به گفتار تبدیل کن.", "Turn Persian text into speech."),
-    setup: t("محیط پردازش و مدل گفتار را روی این دستگاه آماده کن.", "Prepare the runtime and speech model on this device."),
+    setup: t("مدل‌ها و محیط‌های پردازش را روی این دستگاه مدیریت کن.", "Manage models and processing runtimes on this device."),
+    sfx: t("افکت‌های صوتی و صداهای محیطی تولید کن.", "Generate sound effects and ambience."),
     voices: t("نمونه‌های صدای مرجع را اضافه و مدیریت کن.", "Add and manage reference recordings."),
     dictionary: "",
     history: "",
@@ -726,6 +755,7 @@ function App() {
         </Panel> :
           status && page && <>
           {page === "setup" && <Setup status={status} t={t} action={action} openStudio={() => setPage("studio")} />}
+          {page === "sfx" && <SfxStudio t={t} openSetup={() => setPage("setup")} />}
           {page === "dictionary" && <PronunciationPage t={t} />}
           {page === "studio" && <>
             {usesOmni && transcriptPrompt && <MissingVoiceTranscriptDialog key={transcriptPrompt.id} voice={transcriptPrompt} t={t}
