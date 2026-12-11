@@ -1,0 +1,63 @@
+name: Publish Vajin v0.5.0
+on:
+  push:
+    branches:
+      - codex/publish-v0.5.0
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a949e07b3b841812887cb28a851e714d50acf46f
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build interface
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+      - name: Package release
+        run: |
+          python -c "from backend.version import APP_VERSION; assert APP_VERSION == '0.5.0'"
+          python scripts/package.py Vajin-v0.5.0.zip > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - name: Publish release and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VAJIN_RELEASE_COMMIT: a949e07b3b841812887cb28a851e714d50acf46f
+        run: |
+          cat > "${RUNNER_TEMP}/vajin-release-notes.md" <<'NOTES'
+          ## استودیوی افکت صوتی محلی
+
+          - **تولید افکت و صدای محیط** — با توضیح انگلیسی، صداهایی مثل باران، قدم‌ها، ترمز اتوبوس و شلوغی کافه بساز. مدت و Seed قابل تنظیم‌اند و پس از نصب مدل، تولید روی دستگاه انجام می‌شود.
+          - **انتخاب موتور بر اساس دستگاه** — مدل Stable Audio 3 Small SFX با MLX روی مک‌های Apple Silicon یا با LiteRT روی CPU اجرا می‌شود. واجین گزینهٔ سازگار را پیشنهاد می‌دهد و انتخاب و نصب با کاربر است.
+          - **نصب جداگانهٔ موتور و مدل** — کارت راه‌اندازی حجم وزن‌ها، فضای موردنیاز و پیشرفت دانلود را نشان می‌دهد. ابتدا موتور و سپس وزن‌های مدل را نصب کن.
+          - **پخش و دانلود در استودیو** — آخرین افکت را همان‌جا پخش کن یا به‌صورت WAV دانلود کن. افکت‌های قبلی در تاریخچه در دسترس‌اند.
+          - **تاریخچهٔ جدا برای گفتار و افکت** — دو تب برای مرور خروجی‌ها اضافه شده‌اند. حذف گروهی فقط روی تب فعال اعمال می‌شود.
+          - **API محلی SFX** — ابزارهای دیگر می‌توانند با مسیر `/api/v1/sfx` درخواست تولید بدهند و خروجی WAV را دریافت کنند.
+
+          نصب و تولید واقعی با LiteRT روی ویندوز x64 در GitHub Actions و تولید با MLX و LiteRT روی مک Apple Silicon بررسی شده‌اند. مدل‌ها جداگانه دانلود می‌شوند.
+
+          ## Local Sound Effects Studio
+
+          - Generate sound effects and ambience from an English prompt, with duration and seed controls.
+          - Choose the recommended engine for your device or switch between compatible MLX and LiteRT CPU options.
+          - Install the runtime and weights separately. Setup shows model download size, disk space, and progress.
+          - Play or download the latest WAV in the studio. Browse and delete speech or sound effects in their own history tabs.
+          - Use the local SFX API to generate and retrieve WAV files from other tools.
+          NOTES
+          gh release create v0.5.0 Vajin-v0.5.0.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$VAJIN_RELEASE_COMMIT" \
+            --title "Vajin v0.5.0 · Local Sound Effects Studio" \
+            --notes-file "${RUNNER_TEMP}/vajin-release-notes.md" --latest
+          gh release view v0.5.0 --repo "$GITHUB_REPOSITORY" --json url,tagName,assets,targetCommitish
