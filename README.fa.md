@@ -21,7 +21,7 @@
 
 ## نصب روی مک
 
-۱. فایل `Vajin-v0.3.1.zip` را از [صفحهٔ انتشار در گیت‌هاب](https://github.com/mahandevix/vajin/releases/tag/v0.3.1) بگیرید و از حالت فشرده خارج کنید. فایل بررسی صحت بسته، `SHA256SUMS.txt`، در همان صفحه در دسترس است.
+۱. فایل `Vajin-v0.5.0.zip` را از [صفحهٔ انتشار در گیت‌هاب](https://github.com/mahandevix/vajin/releases/tag/v0.5.0) بگیرید و از حالت فشرده خارج کنید. فایل بررسی صحت بسته، `SHA256SUMS.txt`، در همان صفحه در دسترس است.
 
 ۲. در پوشهٔ استخراج‌شده، `start.command` را باز کنید. اگر Finder فایل را باز نمی‌کند، در Terminal وارد همان پوشه شوید و `bash start.command` را بزنید.
 
