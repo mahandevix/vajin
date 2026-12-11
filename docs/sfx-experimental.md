@@ -1,24 +1,38 @@
-# SFX experimental integration (not release-ready)
+# Experimental SFX integration
 
-Base: Vajin 0.3.1. No changes to existing application routes, storage, TTS or frontend in this initial benchmark commit.
+Vajin's Setup page shows separate speech and sound-effect models. For Stable
+Audio 3 Small SFX, select MLX on Apple Silicon or LiteRT CPU on Apple Silicon,
+Windows x64, or supported Linux architectures. Vajin recommends an engine
+based on system compatibility, disk space and reported memory pressure.
+An explicit selection is saved independently of speech preferences.
 
-## Architecture verified in source
+Install the selected engine first. Vajin downloads the pinned runtime source
+and installs its dependencies in a dedicated Python environment. Install
+the model weights separately after license acceptance. Each required weight
+is checked against its SHA-256 hash. Stable Audio Open Small remains an
+evaluation candidate.
 
-- backend/app.py creates FastAPI, existing Provisioner/OmniProvisioner, Generator and Storage; local-only middleware validates Host and Origin and requires X-Studio-Token for writes.
-- backend/jobs.py uses Generator.lock (RLock), active generation ID and persistent Chatterbox worker. OmniVoice uses a subprocess. Generator.stop() unloads both; do not call it while speech is active.
-- backend/omnivoice.py uses pinned sources, hash verification, runtime separation and explicit installation. Reuse its provisioning pattern rather than treating SFX as a speech ModelId.
-- frontend/src/main.tsx uses React, shared Button/Select, translation function and navigation. Add a separate page only after a real engine passes validation.
-- backend/storage.py uses SQLite items by kind. Prefer a separate SFX root and database to prevent accidental speech-history deletion.
+For a local test run on macOS, use `start-sfx.command`. It defaults to port
+8011 and reuses the neighboring speech checkout's data when available.
+An explicit `PVS_DATA_DIR` takes precedence. Without either, Vajin uses its
+normal application data directory. SFX models and history live under its
+own `sfx/` subdirectory.
+
+From Sound Effects, enter a short English prompt, choose 1–30 seconds and optionally set a seed.
+The runtime uses local weights in offline mode after installation. Sound
+Effects keeps its own WAV files and history. Speech and SFX generation share
+a lock so both jobs cannot occupy the device at the same time.
 
 ## Candidate sources
 
 - https://huggingface.co/stabilityai/stable-audio-3-small-sfx
 - https://huggingface.co/stabilityai/stable-audio-3-optimized
 - https://github.com/Stability-AI/stable-audio-3/tree/main/optimized/mlx
+- https://github.com/Stability-AI/stable-audio-3/tree/main/optimized/tflite
 - https://huggingface.co/stabilityai/stable-audio-open-small
 - https://stability.ai/license
 
-Do not install weights without accepting the applicable model license. Check the exact pinned revision and licenses for weights, text encoder, decoder and runtime. Commercial permission is conditional; do not infer it from the MIT license of Vajin. MLX is the first experimental path; Open Small CPU/MPS/CUDA are separate experiments. No backend is certified by this document.
+Do not install weights without accepting the applicable model license. Check the exact pinned revision and licenses for weights, text encoder, decoder and runtime. Commercial permission is conditional; do not infer it from the MIT license of Vajin. Both integrated runtimes are experimental. Open Small remains a separate evaluation.
 
 ## Benchmark
 
@@ -32,19 +46,23 @@ Open Small: use --model open-small --open-model-dir /path/to/local/model --devic
 
 The runner is experimental and has not been executed against either model. Confirm upstream CLI arguments and offline behavior at the pinned revision before running. Ten cases per model; records WAV format, duration, silence, clipping, wall time and process RSS where available. Loading/inference time is available only if the worker emits it. GPU memory and listening quality remain null until measured. PCM clipping metrics are not a perceptual distortion score. Preserve the logs and listen to all files. Never mark a model ready based on the script alone.
 
-## Proposed API contract (not implemented)
+## Local API
 
-All routes under /api/v1/sfx; existing host/origin protections and an explicit local session token. No arbitrary filesystem paths in requests. Use UUIDs, validate project IDs, constrain duration and seed to verified engine limits.
+All routes are under `/api/v1/sfx` and use the application's existing Host, Origin and write-token protection. Jobs and outputs use UUIDs.
 
-- GET /models: installed models, capability limits, readiness, revision, license.
-- POST /jobs: prompt, duration, model_id, seed, project_id; return 202 plus job_id.
-- GET /jobs/{job_id}: state (queued/running/completed/failed/cancelled), stage, progress only when measured, outputs and safe metadata.
+- GET /models: engine compatibility, limits and installation status. Integrated model IDs are `sa3-mlx` and `sa3-cpu`.
+- PUT /selection: save the compatible model ID chosen by the user.
+- POST /models/{model_id}/runtime: install the engine.
+- POST /models/{model_id}/install: install model weights after the engine is installed. Pass `{"license_accepted": true}`.
+- POST /models/{model_id}/cancel: cancel provisioning. DELETE /models/{model_id}?confirmed=true removes weights and retains the engine.
+- POST /jobs: prompt, duration, model_id, seed, project_id; return 202 with id.
+- GET /jobs/{job_id}: state (running/completed/failed/cancelled) and the result when available.
 - POST /jobs/{job_id}/cancel: terminate and reap worker, remove partial output.
-- GET /outputs/{output_id}: metadata.
+- GET /outputs lists history. GET /outputs/{output_id} returns metadata.
 - GET /outputs/{output_id}/audio?format=wav: validated output ID and allowlisted format only.
-- DELETE /outputs/{output_id}: explicit confirmed deletion, SFX storage only.
+- DELETE /outputs/{output_id}?confirmed=true: delete that effect from SFX storage.
 
-Python client example for future implementation:
+Python client example:
 
     import requests
     base = "http://127.0.0.1:8000"
@@ -55,7 +73,7 @@ Python client example for future implementation:
             "model_id": "sa3-mlx", "seed": 42, "project_id": "story-001"
         }, timeout=10)
         response.raise_for_status()
-        print(response.json()["job_id"])
+        print(response.json()["id"])
 
 ## Integration gates
 
@@ -65,4 +83,4 @@ Python client example for future implementation:
 4. Preserve native audio; separate postprocessed versions. History, playback, comparison, waveform, WAV/MP3, seed and deletion stay in SFX. No music-generation controls.
 5. API security, WAV real output, cancellation, memory/disk/download errors, offline test, TTS regression tests, UI RTL/theme tests and target hardware 20-case listening review. Do not merge or release until these pass.
 
-Status: initial research and experimental benchmark scaffolding only; production feature and API not implemented. No real model runs or TTS regression results yet.
+Status: LiteRT CPU generated two real five-second WAV files through Vajin's API on Apple Silicon using an existing installation with Hugging Face offline mode enabled. Both outputs were downloadable, the newer one appeared in the studio status, and both were retained in history. A local MLX job on Apple Silicon also produced a valid 10-second stereo WAV at 44.1 kHz in 5.08 seconds. Fresh Windows x64 installation and synthesis remain unverified.

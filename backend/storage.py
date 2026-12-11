@@ -45,6 +45,11 @@ class Storage:
             rows = db.execute("SELECT body FROM items WHERE kind=? ORDER BY rowid DESC", (kind,)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
+    def latest(self, kind):
+        with self.connect() as db:
+            row = db.execute("SELECT body FROM items WHERE kind=? ORDER BY rowid DESC LIMIT 1", (kind,)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def get(self, kind, key):
         with self.connect() as db:
             row = db.execute("SELECT body FROM items WHERE kind=? AND id=?", (kind, key)).fetchone()

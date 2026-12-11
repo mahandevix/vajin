@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { AdvancedSettings } from "./advanced-settings"
 import { AddIcon, BookIcon, CheckIcon, ChipIcon, DatabaseIcon, DownIcon, DownloadIcon, EditorIcon, FlagIcon, GlobeIcon, HelpIcon, HistoryIcon, MusicIcon, RepeatIcon, SettingsIcon, VoiceIcon } from "./solar-icons"
-import { api, ApiError, exportNarration, type Entry, type ModelId, type OmniOptions, type Options, type Page, type Prefs, type SpeechModel, type Status, type Voice } from "./api"
+import { api, ApiError, exportNarration, type Entry, type ModelId, type OmniOptions, type Options, type Page, type Prefs, type SfxModel, type SfxOutput, type SpeechModel, type Status, type Voice } from "./api"
 import { NarrationOutput, updateNarration, type Paragraph } from "./narration"
 import { PronunciationDialog, PronunciationPage, selectedPronunciationWord } from "./pronunciation"
 import { MissingVoiceTranscriptDialog, ReferenceTranscriptField, ReferenceVoiceDialog } from "./reference-voice"
@@ -26,6 +26,7 @@ const pages = [
   ["setup", "راه‌اندازی", "Setup", FlagIcon],
 ] as const
 type Translate = (fa: string, en: string) => string
+type HistoryTab = "speech" | "sfx"
 type Action = (path: string, method?: string, data?: object) => Promise<boolean>
 const audioUrl = (entry: Entry) => `/api/history/${entry.id}/audio`
 const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`
@@ -92,15 +93,39 @@ function modelLabel(model: SpeechModel, status: Status, t: Translate) {
     ? `${name} · ${t("پیشنهادی", "Recommended")}` : name
 }
 
-function ModelMetrics({ model, t }: { model: SpeechModel; t: Translate }) {
+function ModelMetrics({ model, t, downloadLabel }: {
+  model: Pick<SpeechModel, "download_bytes" | "required_bytes" | "free_bytes" | "memory_bytes">
+  t: Translate; downloadLabel?: string
+}) {
   return <dl className="metrics">
-    <div><dt>{t("حجم تقریبی دانلود", "Estimated download")}</dt><dd dir="ltr">{size(model.download_bytes)}</dd></div>
+    <div><dt>{downloadLabel ?? t("حجم تقریبی دانلود", "Estimated download")}</dt><dd dir="ltr">{size(model.download_bytes)}</dd></div>
     <div><dt>{t("فضای پیشنهادی", "Recommended space")}</dt><dd dir="ltr">{size(model.required_bytes)}</dd></div>
     <div><dt>{t("فضای آزاد", "Available space")}</dt><dd dir="ltr">{size(model.free_bytes)}</dd></div>
     {model.memory_bytes != null && <div>
       <dt>{t("رم تخمینی هنگام اجرا", "Estimated runtime memory")}</dt><dd dir="ltr">{model.memory_bytes / 1024 ** 3} GiB</dd>
     </div>}
   </dl>
+}
+
+function ModelTransfer({ name, transfer, job, t }: {
+  name: string; transfer: { saved: number; total: number }; job: SpeechModel["job"]; t: Translate
+}) {
+  return <div className="transfer">
+    <div className="spread">
+      <span>{t("پیشرفت دانلود", "Download progress")}</span>
+      <span dir="ltr">{size(transfer.saved)} / {size(transfer.total)}</span>
+    </div>
+    <progress aria-label={`${t("پیشرفت دانلود", "Download progress")} · ${name}`}
+      value={transfer.saved} max={transfer.total || undefined} />
+    {job.file && <p role="status">
+      {job.phase === "checking_prefix" ? t("در حال بررسی فایل ناقص", "Checking the saved download") :
+        job.phase === "verifying" ? t("در حال بررسی سلامت فایل", "Verifying file integrity") :
+        job.phase === "extracting" ? t("در حال آماده‌سازی موتور", "Preparing the local runtime") :
+        job.phase === "connecting" ? t("در حال اتصال", "Connecting") :
+        t("در حال دریافت فایل", "Downloading")} · <bdi>{job.file}</bdi>
+      {!!job.speed && <> · <bdi>{size(job.speed)}/s</bdi></>}
+    </p>}
+  </div>
 }
 
 const omniEngines = { torch: "PyTorch", onnx: "ONNX Runtime", mlx: "Apple MLX" }
@@ -304,22 +329,8 @@ function ModelSetup({ model, status, t, action, chooseVariant, removeVariant }: 
         `Local test: ${model.benchmark.elapsed.toFixed(1)} s to generate ${model.benchmark.duration.toFixed(1)} s of audio`,
       )}</p>}
       {job.phase === "runtime" && <p role="status">{t("در حال نصب موتور OmniVoice…", "Installing the OmniVoice runtime…")}</p>}
-      {!model.usable && transfer && job.phase !== "runtime" && (provisioning || transfer.saved > 0) && <div className="transfer">
-        <div className="spread">
-          <span>{t("پیشرفت دانلود", "Download progress")}</span>
-          <span dir="ltr">{size(transfer.saved)} / {size(transfer.total)}</span>
-        </div>
-        <progress aria-label={`${t("پیشرفت دانلود", "Download progress")} · ${model.name}`}
-          value={transfer.saved} max={transfer.total || undefined} />
-        {job.file && <p role="status">
-          {job.phase === "checking_prefix" ? t("در حال بررسی فایل ناقص", "Checking the saved download") :
-            job.phase === "verifying" ? t("در حال بررسی سلامت فایل", "Verifying file integrity") :
-            job.phase === "extracting" ? t("در حال آماده‌سازی موتور", "Preparing the local runtime") :
-            job.phase === "connecting" ? t("در حال اتصال", "Connecting") :
-            t("در حال دریافت فایل", "Downloading")} · <bdi>{job.file}</bdi>
-          {!!job.speed && <> · <bdi>{size(job.speed)}/s</bdi></>}
-        </p>}
-      </div>}
+      {!model.usable && transfer && job.phase !== "runtime" && (provisioning || transfer.saved > 0) &&
+        <ModelTransfer name={model.name} transfer={transfer} job={job} t={t} />}
       {job.error && <p className="error" dir="auto">{job.error}</p>}
       <div className="row">
         {!model.ready && <Button disabled={busy || generating || omniSetupBusy} onClick={() => action(`${route}/install`, "POST", {})}>
@@ -368,27 +379,257 @@ function ModelSetup({ model, status, t, action, chooseVariant, removeVariant }: 
   </Panel>
 }
 
-function SfxModelCards({ t }: { t: Translate }) {
-  const candidates = [
-    { name: "Stable Audio 3 Small SFX", url: "https://huggingface.co/stabilityai/stable-audio-3-small-sfx", description: t("مدل اصلی پیشنهادی برای ساخت افکت اشیا، حرکت، طبیعت و صداهای محیطی؛ مسیر آزمایشی MLX روی مک.", "Primary candidate for object, movement, nature and ambient sound effects; experimental MLX path on Mac.") },
-    { name: "Stable Audio Open Small", url: "https://huggingface.co/stabilityai/stable-audio-open-small", description: t("مدل جایگزین سبک‌تر برای تولید افکت‌های کوتاه؛ سازگاری و کیفیت هنوز در واجین تأیید نشده است.", "Lighter alternative for short sound effects; compatibility and quality are not yet verified in Vajin.") },
-  ]
-  return <>{candidates.map(model => <Panel key={model.name} title={model.name} headingActions={<span className="model-badge">{t("در حال توسعه", "In development")}</span>}>
-    <p>{model.description}</p>
-    <p>{t("نصب اختیاری است. دانلود و تولید پس از اعتبارسنجی موتور و مجوز فعال می‌شوند.", "Installation is optional. Download and generation will be enabled after runtime and license validation.")}</p>
-    <div className="row">
-      <Button disabled><DownloadIcon size={16} />{t("دانلود مدل", "Download model")}</Button>
-      <a href={model.url} target="_blank" rel="noreferrer">{t("منبع و مجوز", "Source and license")}</a>
-    </div>
-  </Panel>)}</>
+function currentSfxModel(status: Status) {
+  const { models, selected_model, recommended_model } = status.sfx
+  return models.find(model => model.id === selected_model && model.supported)
+    ?? models.find(model => model.id === recommended_model)
+    ?? models.find(model => model.supported)
+    ?? models[0]
 }
 
-function SfxStudio({ t, openSetup }: { t: Translate; openSetup: () => void }) {
-  return <Panel title={t("استودیوی افکت صوتی", "Sound effects studio")} icon={<MusicIcon size={18} />}>
-    <p>{t("افکت‌های صوتی و صداهای محیطی بساز؛ مانند قدم زدن، باران، ترافیک و تعامل با اشیا. این بخش مستقل از تولید گفتار است و موسیقی تولید نمی‌کند.", "Create sound effects and ambience, such as footsteps, rain, traffic and object interactions. This studio is separate from speech generation and does not generate music.")}</p>
-    <p role="status">{t("تولید افکت صوتی تا تأیید موتور روی سخت‌افزار هدف در دسترس نیست.", "Sound generation is unavailable until an engine is verified on the target hardware.")}</p>
-    <div className="row"><Button variant="outline" onClick={openSetup}>{t("مدیریت مدل‌ها", "Manage models")}</Button></div>
+function SfxModelPicker({ status, t, action, showSize = false }: {
+  status: Status; t: Translate; action: Action; showSize?: boolean
+}) {
+  const [selecting, setSelecting] = useState(false)
+  const model = currentSfxModel(status)
+  const recommended = status.sfx.recommended_model
+  return <label>
+    {t("موتور و مدل افکت صوتی", "Sound effect engine and model")}
+    <Select value={model.id} disabled={selecting || !status.sfx.models.some(option => option.supported)}
+      onChange={async event => {
+        setSelecting(true)
+        try { await action("v1/sfx/selection", "PUT", { model_id: event.target.value }) }
+        finally { setSelecting(false) }
+      }}>
+      {status.sfx.models.map(option => <option key={option.id} value={option.id} disabled={!option.supported}>
+        {option.engine} · {option.name}{showSize ? ` · ${size(option.download_bytes)}` : ""}
+        {option.id === recommended ? t(" · پیشنهادی", " · Recommended") : ""}
+        {!option.supported ? t(" · ناسازگار", " · Incompatible") : ""}
+      </option>)}
+    </Select>
+  </label>
+}
+
+function sfxEnginePackageSize(model: SfxModel, hardware: Status["hardware"]) {
+  // Published MLX/MLX Metal wheel sizes across releases and ai-edge-litert
+  // 2.2.0 wheels for each platform. Other dependencies are separate.
+  if (model.id === "sa3-mlx") return "≈ 48–82 MB"
+  if (hardware.system === "Windows") return "≈ 18 MB"
+  if (hardware.system === "Darwin") return "≈ 11 MB"
+  return /arm|aarch/i.test(hardware.architecture) ? "≈ 14 MB" : "≈ 21 MB"
+}
+
+function SfxInstallation({ model, status, t, action }: { model: SfxModel; status: Status; t: Translate; action: Action }) {
+  const [accepted, setAccepted] = useState(false)
+  const [pending, setPending] = useState(false)
+  const job = model.job
+  const transfer = model.download_progress
+  const installing = job.state === "runtime" || job.state === "install"
+  const installingEngine = job.state === "runtime" || job.phase === "runtime"
+  const busy = pending || installing || job.state === "validate" || status.sfx.job.state === "running"
+  const route = `v1/sfx/models/${model.id}`
+  const manage = async (path: string, method?: string, data?: object) => {
+    setPending(true)
+    try { await action(path, method, data) } finally { setPending(false) }
+  }
+  return <Panel title={model.name} headingActions={<div className="model-status">
+    {model.ready
+      ? <span className="model-badge model-badge-ready"><CheckIcon size={15} />{t("آماده", "Ready")}</span>
+      : model.supported && <span className="model-badge">
+        {installing || job.state === "validate" ? t("در حال آماده‌سازی…", "Preparing…") : t("نیاز به نصب", "Installation required")}
+      </span>}
+    {model.id === status.sfx.selected_model && model.ready && <span className="model-badge">{t("مدل فعال", "Active model")}</span>}
+    <span className="model-badge">{t("آزمایشی", "Experimental")}</span>
+  </div>}>
+    <p>{model.id === "sa3-mlx"
+      ? t("برای افکت‌ها و صداهای محیطی، با پردازندهٔ گرافیکی مک‌های Apple Silicon.", "For sound effects and ambience using the Apple Silicon GPU.")
+      : t("برای افکت‌ها و صداهای محیطی، با پردازندهٔ مرکزی و نسخهٔ INT8 مدل.", "For sound effects and ambience using the CPU and INT8 model variant.")}</p>
+    <SfxModelPicker status={status} t={t} action={action} showSize />
+    <ModelMetrics model={model} t={t} downloadLabel={t("حجم دانلود وزن‌های مدل", "Model weights download")} />
+    {!model.supported && <p role="status">{t("در این سیستم موتور سازگاری برای تولید افکت در دسترس نیست.",
+      "No compatible sound effect engine is available on this system.")}</p>}
+    {model.supported && <div className="stack">
+      {!model.engine_installed && <p>{t("این مدل به نصب محیط پردازش نیاز دارد. بعد از نصب موتور می‌توانی وزن‌ها را دانلود کنی.",
+        "This model requires a processing runtime. Install the engine before downloading the weights.")}</p>}
+      <details>
+        <summary>{t("حجم بستهٔ اصلی موتور", "Core runtime package size")}{" · "}
+          <bdi>{sfxEnginePackageSize(model, status.hardware)}</bdi>
+        </summary>
+        <p>{t("حجم کل دانلود موتور به وابستگی‌های سیستم بستگی دارد.",
+          "Total runtime download size depends on the system’s dependencies.")}</p>
+      </details>
+      {!model.engine_installed && <div className="row">
+        <Button variant="outline" disabled={busy} onClick={() => void manage(`${route}/runtime`)}>
+          {installingEngine ? t("در حال نصب محیط پردازش…", "Installing runtime…") : t("نصب محیط پردازش", "Install runtime")}
+        </Button>
+        {installingEngine && <Button variant="outline" disabled={pending} onClick={() => void manage(`${route}/cancel`)}>
+          {t("لغو", "Cancel")}
+        </Button>}
+      </div>}
+      {installingEngine && <progress aria-label={t("در حال نصب محیط پردازش", "Installing runtime")} />}
+      <a href={model.license_url} target="_blank" rel="noreferrer">{t("منبع و مجوز", "Source and license")}</a>
+      {!model.ready && !installingEngine && (installing || transfer.saved > 0) &&
+        <ModelTransfer name={model.name} transfer={transfer} job={job} t={t} />}
+      {job.error && <p role="alert" className="error" dir="auto">{job.error}</p>}
+      {model.engine_installed && !model.ready && !installing && <label className="check">
+        <input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)} />
+        {t("شرایط مجوز مدل را خوانده‌ام و می‌پذیرم.", "I have read and accept the model license terms.")}
+      </label>}
+      <div className="row">
+        {!model.ready && model.engine_installed && <Button disabled={busy || !accepted}
+          onClick={() => void manage(`${route}/install`, "POST", { license_accepted: true })}>
+          <DownloadIcon size={16} />{t("دانلود مدل", "Download model")}
+        </Button>}
+        {installing && !installingEngine && <Button variant="outline" disabled={pending} onClick={() => void manage(`${route}/cancel`)}>
+          {t("لغو", "Cancel")}
+        </Button>}
+        {model.installed && !installing && <Button variant="outline" className="clear-history" disabled={busy} onClick={() => {
+          if (confirm(t("وزن‌های این مدل حذف شوند؟", "Remove this model’s weights?"))) {
+            void manage(`${route}?confirmed=true`, "DELETE")
+          }
+        }}>{t("حذف وزن‌های مدل", "Delete model weights")}</Button>}
+      </div>
+    </div>}
   </Panel>
+}
+
+function SfxModelCards({ status, t, action }: { status: Status; t: Translate; action: Action }) {
+  const model = currentSfxModel(status)
+  return <>
+    <SfxInstallation key={model.id} model={model} status={status} t={t} action={action} />
+    <Panel title="Stable Audio Open Small" headingActions={<span className="model-badge">{t("در انتظار آزمون", "Awaiting validation")}</span>}>
+      <p>{t("مدل سبک‌تر برای افکت‌های کوتاه و صداهای محیطی. نصب پس از آزمون موتور فعال می‌شود.",
+        "A lighter candidate for short sound effects and ambience. Installation requires runtime validation.")}</p>
+      <a href="https://huggingface.co/stabilityai/stable-audio-open-small" target="_blank" rel="noreferrer">
+        {t("مدل و شرایط مجوز", "Model and license terms")}
+      </a>
+    </Panel>
+  </>
+}
+
+function SfxStudio({ status, t, action, openSetup, openHistory }: {
+  status: Status; t: Translate; action: Action; openSetup: () => void; openHistory: () => void
+}) {
+  const [prompt, setPrompt] = useState("")
+  const [duration, setDuration] = useState("5")
+  const [seed, setSeed] = useState("")
+  const [pending, setPending] = useState(false)
+  const [savedOutput, setSavedOutput] = useState<SfxOutput>()
+  const { job, latest_output: latestOutput } = status.sfx
+  const needsHistoryLookup = latestOutput === undefined
+  const latest = needsHistoryLookup ? job.output ?? savedOutput : latestOutput
+  const model = currentSfxModel(status)
+  const running = job.state === "running"
+
+  useEffect(() => {
+    // Older servers still publish the completed job and persist its WAV in history.
+    if (!needsHistoryLookup) return
+    if (job.output) {
+      setSavedOutput(job.output)
+      return
+    }
+    let current = true
+    void api<SfxOutput[]>("v1/sfx/outputs").then(items => {
+      if (current) setSavedOutput(items[0])
+    }).catch(() => {
+      // The next status update or studio visit can resync the saved output.
+    })
+    return () => { current = false }
+  }, [needsHistoryLookup, job.id, job.state, job.output?.id])
+
+  return <div className="stack">
+    return <Panel title={t("استودیوی افکت صوتی", "Sound effects studio")} icon={<MusicIcon size={18} />}
+      headingActions={<Button variant="outline" onClick={openSetup}>{t("مدیریت مدل‌ها", "Manage models")}</Button>}>
+      <SfxModelPicker status={status} t={t} action={action} />
+      {!model.ready && <p role="status">{t("برای تولید افکت، مدل آزمایشی را از بخش راه‌اندازی نصب کن.",
+        "Install the experimental model in Setup to generate effects.")}</p>}
+      <form className="stack" onSubmit={async event => {
+        event.preventDefault()
+        setPending(true)
+        try {
+          await action("v1/sfx/jobs", "POST", {
+            model_id: model.id, prompt: prompt.trim(), duration: Number(duration), seed: seed === "" ? null : Number(seed),
+          })
+        } finally { setPending(false) }
+      }}>
+        <label className="stack">{t("توضیح افکت به انگلیسی", "Effect description in English")}
+          <textarea rows={4} dir="ltr" value={prompt} maxLength={500} required
+            placeholder="Heavy rain on a window, with distant thunder"
+            onChange={event => setPrompt(event.target.value)} />
+        </label>
+        <div className="row sfx-options">
+          <label>{t("مدت (ثانیه)", "Duration (seconds)")}
+            <input type="number" dir="ltr" min={1} max={model.max_seconds} step={1} required value={duration}
+              onChange={event => setDuration(event.target.value)} />
+          </label>
+          <label>{t("سید (اختیاری)", "Seed (optional)")}
+            <input type="number" dir="ltr" min={0} max={4294967295} step={1} value={seed}
+              onChange={event => setSeed(event.target.value)} />
+          </label>
+        </div>
+        <div className="row">
+          <Button type="submit" disabled={!model.ready || running || pending || !prompt.trim() || status.generation.state === "running"}>
+            {running ? t("در حال تولید…", "Generating…") : t("تولید افکت", "Generate effect")}
+          </Button>
+          {running && <Button variant="outline" onClick={() => void action(`v1/sfx/jobs/${job.id}/cancel`)}>
+            {t("لغو تولید", "Cancel generation")}
+          </Button>}
+          {job.state === "cancelled" && <span role="status">{t("تولید لغو شد.", "Generation cancelled.")}</span>}
+        </div>
+      </form>
+      {job.error && <p className="error" role="alert" dir="auto">{job.error}</p>}
+    </Panel>
+    <Panel title={t("خروجی صدا", "Audio output")} icon={<MusicIcon size={18} />}
+      headingActions={latest && <Button variant="outline" onClick={openHistory}>
+        {t("تاریخچهٔ افکت صوتی", "Sound effect history")}
+      </Button>}>
+      {latest ? <SfxPlayer key={latest.id} output={latest} status={status} t={t} preload="metadata" /> :
+        running ? <div role="status">
+          <p className="row"><span className="activity-spinner" aria-hidden="true" />
+            {t("در حال تولید افکت صوتی…", "Generating sound effect…")}</p>
+          <progress aria-label={t("وضعیت تولید افکت", "Sound effect generation status")} />
+        </div> : <div className="empty-state"><MusicIcon size={24} />
+          <p>{t("خروجی پس از تولید در اینجا نمایش داده می‌شود.", "Generated audio appears here.")}</p>
+        </div>}
+    </Panel>
+  </div>
+}
+
+function SfxPlayer({ output, status, t, actions, preload = "none" }: {
+  output: SfxOutput; status: Status; t: Translate; actions?: ReactNode; preload?: "none" | "metadata"
+}) {
+  const sound = `/api/v1/sfx/outputs/${output.id}/audio`
+  const engine = status.sfx.models.find(option => option.id === output.model_id)?.engine
+  return <div className="audio-output">
+    <p dir="auto" className="original">{output.prompt}</p>
+    <audio controls preload={preload} src={sound} aria-label={t("پخش افکت", "Play effect")} />
+    <div className="spread audio-output-details">
+      <span><bdi>{output.duration} s</bdi> · {t("سید", "Seed")} <bdi>{output.seed}</bdi>
+        {engine && <> · <bdi>{engine}</bdi></>}</span>
+      <div className="row">
+        <a className="download" href={`${sound}?download=true`} download>{t("دانلود WAV", "Download WAV")}</a>
+        {actions}
+      </div>
+    </div>
+  </div>
+}
+
+function SfxHistory({ outputs, status, t, clearing, onDelete }: {
+  outputs: SfxOutput[] | undefined; status: Status; t: Translate; clearing: boolean
+  onDelete: (id: string) => Promise<void>
+}) {
+  if (!outputs) return <p role="status">{t("در حال دریافت تاریخچهٔ افکت‌ها…", "Loading sound effect history…")}</p>
+  if (!outputs.length) return <div className="empty-state"><HistoryIcon size={24} />
+    <p>{t("هنوز افکت صوتی ذخیره نشده است.", "No sound effects saved yet.")}</p>
+  </div>
+  return <div className="stack">
+    {outputs.map(item => <article className="panel" key={item.id}>
+      <SfxPlayer output={item} status={status} t={t}
+        actions={<Button variant="ghost" disabled={clearing} onClick={() => void onDelete(item.id)}>
+          {t("حذف", "Delete")}
+        </Button>} />
+    </article>)}
+  </div>
 }
 
 function Setup({ status, t, action, openStudio }: { status: Status; t: Translate; action: Action; openStudio: () => void }) {
@@ -409,7 +650,7 @@ function Setup({ status, t, action, openStudio }: { status: Status; t: Translate
     {omni && <ModelSetup key={omni.id} model={omni} status={status} t={t} action={action}
       chooseVariant={() => setOmniDialog("choose")} removeVariant={installed.length ? () => setOmniDialog("remove") : undefined} />}
     <h2 id="sfx-models">{t("مدل‌های افکت صوتی", "Sound effect models")}</h2>
-    <SfxModelCards t={t} />
+    <SfxModelCards status={status} t={t} action={action} />
     {omni && omniDialog && <OmniVariantDialog variants={omniDialog === "remove" ? installed : variants}
       current={omni} status={status} t={t} action={action} mode={omniDialog}
       onChoose={id => { setSelectedOmni(id); setOmniDialog(undefined) }} close={() => setOmniDialog(undefined)} />}
@@ -436,6 +677,9 @@ function App() {
   const [page, setPage] = useState<Page>()
   const [voices, setVoices] = useState<Voice[]>([])
   const [history, setHistory] = useState<Entry[]>([])
+  const [historyTab, setHistoryTab] = useState<HistoryTab>("speech")
+  const [sfxHistory, setSfxHistory] = useState<SfxOutput[]>()
+  const [sfxHistoryVersion, setSfxHistoryVersion] = useState(0)
   const [{ text, paragraphs }, setSpeech] = useState({ text: "", paragraphs: [] as Paragraph[], nextKey: 0 })
   const [selectedWord, setSelectedWord] = useState("")
   const [pronunciationSelection, setPronunciationSelection] = useState("")
@@ -541,11 +785,24 @@ function App() {
     if (narrationDownload) return () => URL.revokeObjectURL(narrationDownload.url)
   }, [narrationDownload])
 
+  const sfxJob = status?.sfx.job
+  useEffect(() => {
+    if (page !== "history" || historyTab !== "sfx" || stopped) return
+    let current = true
+    void api<SfxOutput[]>("v1/sfx/outputs").then(items => {
+      if (current) setSfxHistory(items)
+    }).catch(error => {
+      if (current) showError(error)
+    })
+    return () => { current = false }
+  }, [page, historyTab, stopped, sfxHistoryVersion, sfxJob?.id, sfxJob?.state])
+
   const action: Action = async (path, method = "POST", data) => {
     setMessage("")
     try {
       await api(path, method, data)
-      await Promise.all([refresh(), refreshItems()])
+      if (path.startsWith("v1/sfx/")) await refresh()
+      else await Promise.all([refresh(), refreshItems()])
       return true
     } catch (error) {
       if (method === "DELETE" && path.startsWith("models/")) {
@@ -580,18 +837,33 @@ function App() {
     }
   }
 
-  async function clearHistory() {
-    if (clearingHistory || !confirm(t(
-      "همهٔ فایل‌های صوتی تولیدشده و تاریخچهٔ آن‌ها حذف شوند؟ این کار قابل بازگشت نیست.",
-      "Delete all generated audio files and their history? This cannot be undone.",
-    ))) return
+  async function deleteSoundEffect(id: string) {
+    if (confirm(t("این افکت صوتی حذف شود؟", "Delete this sound effect?")) &&
+        await action(`v1/sfx/outputs/${id}?confirmed=true`, "DELETE")) {
+      setSfxHistoryVersion(version => version + 1)
+    }
+  }
+
+  async function clearHistory(tab: HistoryTab) {
+    const effects = tab === "sfx"
+    if (clearingHistory || !confirm(effects
+      ? t("همهٔ فایل‌های افکت صوتی و تاریخچهٔ آن‌ها حذف شوند؟ این کار قابل بازگشت نیست.",
+          "Delete all sound effect files and their history? This cannot be undone.")
+      : t("همهٔ فایل‌های گفتار و تاریخچهٔ آن‌ها حذف شوند؟ این کار قابل بازگشت نیست.",
+          "Delete all speech files and their history? This cannot be undone."))) return
     setClearingHistory(true)
     setMessage("")
     try {
-      const { failed } = await api<{ deleted: number; failed: number }>("history", "DELETE")
-      setNarrationDownload(undefined)
-      setQuery("")
-      await Promise.all([refresh(), refreshItems()])
+      const route = effects ? "v1/sfx/outputs?confirmed=true" : "history"
+      const { failed } = await api<{ deleted: number; failed: number }>(route, "DELETE")
+      if (effects) {
+        setSfxHistoryVersion(version => version + 1)
+        await refresh()
+      } else {
+        setNarrationDownload(undefined)
+        setQuery("")
+        await Promise.all([refresh(), refreshItems()])
+      }
       if (failed) {
         const count = failed.toLocaleString(pref.language)
         setMessage(t(`${count} خروجی حذف نشد. پخش یا دانلود آن را متوقف کن و دوباره تلاش کن.`,
@@ -735,17 +1007,13 @@ function App() {
     </aside>
     <main>
       <div className={page && page !== "studio" ? "content content-narrow" : "content"}>
-        {page !== "dictionary" && <header className={page === "voices" || page === "history" ? "page-header page-header-actions" : "page-header"}>
+        {page !== "dictionary" && <header className={page === "voices" ? "page-header page-header-actions" : "page-header"}>
           <div>
             {currentPage && <h1>{t(currentPage[1], currentPage[2])}</h1>}
             {page && description[page] && <p>{description[page]}</p>}
           </div>
           {!stopped && page === "voices" && <Button aria-haspopup="dialog" onClick={() => setAddingVoice(true)}>
             <AddIcon size={18} />{t("افزودن صدای مرجع", "Add a reference voice")}
-          </Button>}
-          {!stopped && page === "history" && <Button variant="outline" className="clear-history"
-            disabled={!history.length || running || clearingHistory} onClick={() => void clearHistory()}>
-            {clearingHistory ? t("در حال حذف…", "Deleting…") : t("حذف همهٔ خروجی‌ها", "Delete all audio")}
           </Button>}
         </header>}
         {message && <div role="alert" className="error note" dir="auto">{message}</div>}
@@ -755,7 +1023,13 @@ function App() {
         </Panel> :
           status && page && <>
           {page === "setup" && <Setup status={status} t={t} action={action} openStudio={() => setPage("studio")} />}
-          {page === "sfx" && <SfxStudio t={t} openSetup={() => setPage("setup")} />}
+          {page === "sfx" && <SfxStudio status={status} t={t} action={action} openHistory={() => {
+            setHistoryTab("sfx")
+            setPage("history")
+          }} openSetup={() => {
+            setPage("setup")
+            requestAnimationFrame(() => document.getElementById("sfx-models")?.scrollIntoView())
+          }} />}
           {page === "dictionary" && <PronunciationPage t={t} />}
           {page === "studio" && <>
             {usesOmni && transcriptPrompt && <MissingVoiceTranscriptDialog key={transcriptPrompt.id} voice={transcriptPrompt} t={t}
@@ -905,18 +1179,52 @@ function App() {
             </div>
           </>}
           {page === "history" && <>
-
-            <div className="row search"><label>{t("جست‌وجو", "Search")}<input value={query} onChange={event => setQuery(event.target.value)} /></label><label>{t("ترتیب", "Sort")}<Select value={oldest ? "old" : "new"} onChange={event => setOldest(event.target.value === "old")}><option value="new">{t("جدیدترین", "Newest")}</option><option value="old">{t("قدیمی‌ترین", "Oldest")}</option></Select></label></div>
-            <div className="stack">
-              {!filtered.length && <div className="empty-state"><HistoryIcon size={24} /><p>{query ? t("نتیجه‌ای پیدا نشد.", "No matching results.") : t("هنوز خروجی‌ای ذخیره نشده است.", "No generated audio yet.")}</p></div>}
-              {filtered.map(item => <Panel key={item.id} title={item.voice || t("صدای پیش‌فرض", "Default voice")}>
-                <p>{new Date(item.created).toLocaleString(pref.language)} · {item.elapsed.toFixed(1)} s · <bdi>{item.model_id?.startsWith("omnivoice") ? `OmniVoice ${item.model}` : item.model_id?.startsWith("fish-s2-pro") ? `Fish Audio ${item.model}` : `Chatterbox V${item.model}`}</bdi></p>
-                <details><summary>{t("متن و تنظیمات", "Text and settings")}</summary><p dir="auto" className="original">{item.text}</p><pre dir="ltr">{JSON.stringify(item.model_id?.startsWith("fish-s2-pro") ? { seed: item.options.seed } : item.options, null, 2)}</pre></details>
-                <AudioOutput entry={item} t={t} />
-                <div className="row"><Button variant="outline" onClick={() => reuse(item)}>{t("باز کردن در استودیو", "Reuse in Studio")}</Button>
-                  <Button variant="outline" disabled={!ready || running || Boolean(item.voice_id && !voices.some(saved => saved.id === item.voice_id))} onClick={() => { reuse(item); void generate(item.text, item.voice_id ?? "", item.options) }}>{t("تولید دوباره", "Regenerate")}</Button>
-                  <Button variant="ghost" onClick={() => { if (confirm(t("این خروجی حذف شود؟", "Delete this audio?"))) void action(`history/${item.id}`, "DELETE") }}>{t("حذف", "Delete")}</Button></div>
-              </Panel>)}
+            <div className="row spread history-toolbar">
+              <div className="editor-modes" role="tablist" aria-label={t("نوع تاریخچه", "History type")}>
+                {(["speech", "sfx"] as const).map(tab => <Button key={tab} role="tab" id={`history-tab-${tab}`}
+                  aria-controls={`history-panel-${tab}`} aria-selected={historyTab === tab}
+                  tabIndex={historyTab === tab ? 0 : -1} variant="ghost" onClick={() => setHistoryTab(tab)}
+                  onKeyDown={event => {
+                    let next: HistoryTab
+                    if (event.key === "Home") next = "speech"
+                    else if (event.key === "End") next = "sfx"
+                    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = tab === "speech" ? "sfx" : "speech"
+                    else return
+                    event.preventDefault()
+                    setHistoryTab(next)
+                    document.getElementById(`history-tab-${next}`)?.focus()
+                  }}>
+                  {tab === "speech" ? t("تاریخچهٔ گفتار", "Speech history") : t("تاریخچهٔ افکت صوتی", "Sound effect history")}
+                </Button>)}
+              </div>
+              <Button variant="outline" className="clear-history"
+                disabled={clearingHistory || (historyTab === "speech" ? !history.length || running : !sfxHistory?.length || sfxJob?.state === "running")}
+                onClick={() => void clearHistory(historyTab)}>
+                {clearingHistory ? t("در حال حذف…", "Deleting…") : historyTab === "speech"
+                  ? t("حذف همهٔ خروجی‌های گفتار", "Delete all speech audio")
+                  : t("حذف همهٔ افکت‌های صوتی", "Delete all sound effects")}
+              </Button>
+            </div>
+            <div id="history-panel-speech" role="tabpanel" aria-labelledby="history-tab-speech"
+              hidden={historyTab !== "speech"}>
+              {historyTab === "speech" && <>
+                <div className="row search"><label>{t("جست‌وجو", "Search")}<input value={query} onChange={event => setQuery(event.target.value)} /></label><label>{t("ترتیب", "Sort")}<Select value={oldest ? "old" : "new"} onChange={event => setOldest(event.target.value === "old")}><option value="new">{t("جدیدترین", "Newest")}</option><option value="old">{t("قدیمی‌ترین", "Oldest")}</option></Select></label></div>
+                <div className="stack">
+                  {!filtered.length && <div className="empty-state"><HistoryIcon size={24} /><p>{query ? t("نتیجه‌ای پیدا نشد.", "No matching results.") : t("هنوز خروجی‌ای ذخیره نشده است.", "No generated audio yet.")}</p></div>}
+                  {filtered.map(item => <Panel key={item.id} title={item.voice || t("صدای پیش‌فرض", "Default voice")}>
+                    <p>{new Date(item.created).toLocaleString(pref.language)} · {item.elapsed.toFixed(1)} s · <bdi>{item.model_id?.startsWith("omnivoice") ? `OmniVoice ${item.model}` : item.model_id?.startsWith("fish-s2-pro") ? `Fish Audio ${item.model}` : `Chatterbox V${item.model}`}</bdi></p>
+                    <details><summary>{t("متن و تنظیمات", "Text and settings")}</summary><p dir="auto" className="original">{item.text}</p><pre dir="ltr">{JSON.stringify(item.model_id?.startsWith("fish-s2-pro") ? { seed: item.options.seed } : item.options, null, 2)}</pre></details>
+                    <AudioOutput entry={item} t={t} />
+                    <div className="row"><Button variant="outline" onClick={() => reuse(item)}>{t("باز کردن در استودیو", "Reuse in Studio")}</Button>
+                      <Button variant="outline" disabled={!ready || running || Boolean(item.voice_id && !voices.some(saved => saved.id === item.voice_id))} onClick={() => { reuse(item); void generate(item.text, item.voice_id ?? "", item.options) }}>{t("تولید دوباره", "Regenerate")}</Button>
+                      <Button variant="ghost" onClick={() => { if (confirm(t("این خروجی حذف شود؟", "Delete this audio?"))) void action(`history/${item.id}`, "DELETE") }}>{t("حذف", "Delete")}</Button></div>
+                  </Panel>)}
+                </div>
+              </>}
+            </div>
+            <div id="history-panel-sfx" role="tabpanel" aria-labelledby="history-tab-sfx" hidden={historyTab !== "sfx"}>
+              {historyTab === "sfx" && <SfxHistory outputs={sfxHistory} status={status} t={t}
+                clearing={clearingHistory} onDelete={deleteSoundEffect} />}
             </div>
           </>}
           {page === "settings" && <>
