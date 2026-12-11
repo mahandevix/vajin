@@ -1,4 +1,4 @@
-export type Page = "setup" | "studio" | "voices" | "dictionary" | "history" | "settings"
+export type Page = "setup" | "studio" | "sfx" | "voices" | "dictionary" | "history" | "settings"
 export type ModelId = "chatterbox" | "omnivoice" | "omnivoice-onnx-int4" | "omnivoice-onnx-int8" | "omnivoice-onnx-fp16"
   | `omnivoice-mlx-${"int4" | "int8" | "bf16" | "fp32"}`
 export type OmniOptions = { num_step: number; speed: number; guidance_scale: number; seed: number | null }
