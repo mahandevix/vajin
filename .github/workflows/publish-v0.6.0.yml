@@ -37,6 +37,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view v0.6.0 --repo "$GITHUB_REPOSITORY" --json url,tagName,assets,targetCommitish; then exit 0; fi
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
           ## واجین ۰٫۶٫۰ | تبدیل صوت به متن و زمان‌بندی واژه‌ها
           
