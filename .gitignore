@@ -2,7 +2,7 @@
 .qa-data/
 __pycache__/
 *.pyc
-frontend/node_modules/
+frontend/node_modules
 frontend/dist/
 generated_images/
 *.safetensors
@@ -13,7 +13,7 @@ generated_images/
 *.mp3
 *.zip
 .DS_Store
-.venv-web/
+.venv-web
 .python-runtime/
 release/
 *.sqlite3-*

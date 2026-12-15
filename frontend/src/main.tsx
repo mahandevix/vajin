@@ -1,3 +1,4 @@
+import { Transcription, TranscriptSetup, TranscriptHistory } from "./transcription"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { AdvancedSettings } from "./advanced-settings"
@@ -19,6 +20,7 @@ const presets = [
 const pages = [
   ["studio", "استودیو", "Studio", EditorIcon],
   ["sfx", "افکت صوتی", "Sound Effects", MusicIcon],
+  ["transcription", "تبدیل صوت به متن", "Transcription", VoiceIcon],
   ["voices", "صداها", "Voices", VoiceIcon],
   ["dictionary", "واژه‌نامه", "Dictionary", BookIcon],
   ["history", "تاریخچه", "History", HistoryIcon],
@@ -26,7 +28,8 @@ const pages = [
   ["setup", "راه‌اندازی", "Setup", FlagIcon],
 ] as const
 type Translate = (fa: string, en: string) => string
-type HistoryTab = "speech" | "sfx"
+const tabs = ["speech", "sfx", "transcription"] as const
+type HistoryTab = typeof tabs[number]
 type Action = (path: string, method?: string, data?: object) => Promise<boolean>
 const audioUrl = (entry: Entry) => `/api/history/${entry.id}/audio`
 const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`
@@ -651,6 +654,7 @@ function Setup({ status, t, action, openStudio }: { status: Status; t: Translate
       chooseVariant={() => setOmniDialog("choose")} removeVariant={installed.length ? () => setOmniDialog("remove") : undefined} />}
     <h2 id="sfx-models">{t("مدل‌های افکت صوتی", "Sound effect models")}</h2>
     <SfxModelCards status={status} t={t} action={action} />
+    <TranscriptSetup t={t} />
     {omni && omniDialog && <OmniVariantDialog variants={omniDialog === "remove" ? installed : variants}
       current={omni} status={status} t={t} action={action} mode={omniDialog}
       onChoose={id => { setSelectedOmni(id); setOmniDialog(undefined) }} close={() => setOmniDialog(undefined)} />}
@@ -672,11 +676,14 @@ function AudioOutput({ entry, t, showGenerationTime = false }: { entry: Entry; t
   </div>
 }
 
+const initialTranscript = window.location.hash.match(/^#transcription=([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/)?.[1]
+
 function App() {
   const [status, setStatus] = useState<Status>()
-  const [page, setPage] = useState<Page>()
+  const [page, setPage] = useState<Page | undefined>(initialTranscript ? "transcription" : undefined)
   const [voices, setVoices] = useState<Voice[]>([])
   const [history, setHistory] = useState<Entry[]>([])
+  const [transcript, setTranscript] = useState<string | undefined>(initialTranscript)
   const [historyTab, setHistoryTab] = useState<HistoryTab>("speech")
   const [sfxHistory, setSfxHistory] = useState<SfxOutput[]>()
   const [sfxHistoryVersion, setSfxHistoryVersion] = useState(0)
@@ -988,6 +995,7 @@ function App() {
   const description = {
     studio: t("متن فارسی را به گفتار تبدیل کن.", "Turn Persian text into speech."),
     setup: t("مدل‌ها و محیط‌های پردازش را روی این دستگاه مدیریت کن.", "Manage models and processing runtimes on this device."),
+    transcription: t("صدا را به متن تبدیل کن یا متنی را که داری با صدا هماهنگ کن.", "Transcribe audio or align each word to a reference script."),
     sfx: t("افکت‌های صوتی و صداهای محیطی تولید کن.", "Generate sound effects and ambience."),
     voices: t("نمونه‌های صدای مرجع را اضافه و مدیریت کن.", "Add and manage reference recordings."),
     dictionary: "",
@@ -1023,6 +1031,9 @@ function App() {
         </Panel> :
           status && page && <>
           {page === "setup" && <Setup status={status} t={t} action={action} openStudio={() => setPage("studio")} />}
+          {page === "transcription" && <Transcription t={t} id={transcript} select={setTranscript}
+            setup={() => {setPage("setup"); requestAnimationFrame(() => document.getElementById("transcription-models")?.scrollIntoView())}}
+            />}
           {page === "sfx" && <SfxStudio status={status} t={t} action={action} openHistory={() => {
             setHistoryTab("sfx")
             setPage("history")
@@ -1181,29 +1192,29 @@ function App() {
           {page === "history" && <>
             <div className="row spread history-toolbar">
               <div className="editor-modes" role="tablist" aria-label={t("نوع تاریخچه", "History type")}>
-                {(["speech", "sfx"] as const).map(tab => <Button key={tab} role="tab" id={`history-tab-${tab}`}
+                {tabs.map(tab => <Button key={tab} role="tab" id={`history-tab-${tab}`}
                   aria-controls={`history-panel-${tab}`} aria-selected={historyTab === tab}
                   tabIndex={historyTab === tab ? 0 : -1} variant="ghost" onClick={() => setHistoryTab(tab)}
                   onKeyDown={event => {
                     let next: HistoryTab
                     if (event.key === "Home") next = "speech"
-                    else if (event.key === "End") next = "sfx"
-                    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = tab === "speech" ? "sfx" : "speech"
+                    else if (event.key === "End") next = "transcription"
+                    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = tabs[(tabs.indexOf(tab) + (event.key === "ArrowRight" ? 1 : 2)) % 3]
                     else return
                     event.preventDefault()
                     setHistoryTab(next)
                     document.getElementById(`history-tab-${next}`)?.focus()
                   }}>
-                  {tab === "speech" ? t("تاریخچهٔ گفتار", "Speech history") : t("تاریخچهٔ افکت صوتی", "Sound effect history")}
+                  {tab === "speech" ? t("تاریخچهٔ گفتار", "Speech history") : tab === "sfx" ? t("افکت صوتی", "Sound Effects") : t("تبدیل صوت به متن", "Transcription")}
                 </Button>)}
               </div>
-              <Button variant="outline" className="clear-history"
+              {historyTab !== "transcription" && <Button variant="outline" className="clear-history"
                 disabled={clearingHistory || (historyTab === "speech" ? !history.length || running : !sfxHistory?.length || sfxJob?.state === "running")}
                 onClick={() => void clearHistory(historyTab)}>
                 {clearingHistory ? t("در حال حذف…", "Deleting…") : historyTab === "speech"
                   ? t("حذف همهٔ خروجی‌های گفتار", "Delete all speech audio")
                   : t("حذف همهٔ افکت‌های صوتی", "Delete all sound effects")}
-              </Button>
+              </Button>}
             </div>
             <div id="history-panel-speech" role="tabpanel" aria-labelledby="history-tab-speech"
               hidden={historyTab !== "speech"}>
@@ -1222,6 +1233,7 @@ function App() {
                 </div>
               </>}
             </div>
+            {historyTab === "transcription" && <TranscriptHistory t={t} open={id => {setTranscript(id); setPage("transcription")}} reset={() => setTranscript(undefined)} />}
             <div id="history-panel-sfx" role="tabpanel" aria-labelledby="history-tab-sfx" hidden={historyTab !== "sfx"}>
               {historyTab === "sfx" && <SfxHistory outputs={sfxHistory} status={status} t={t}
                 clearing={clearingHistory} onDelete={deleteSoundEffect} />}
