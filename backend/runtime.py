@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 REQUIREMENTS = Path(__file__).with_name("requirements-engine.txt")
-ENGINE_ENV = REQUIREMENTS.parents[1] / ".venv"
+ENGINE_ENV = Path(os.environ.get("VAJIN_SPEECH_ENV") or REQUIREMENTS.parents[1] / ".venv")
 ENGINE_PYTHON = ENGINE_ENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 # Compressed download estimates for a fresh environment using standard PyPI
 # packages. Working space includes expanded wheels and pip's build/cache files.

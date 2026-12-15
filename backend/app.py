@@ -25,6 +25,7 @@ from .pronunciation import WORD, apply_pronunciations, word_key
 from .runtime import Runtime, installation_details
 from .sfx import SfxStudio, sfx_router
 from .storage import Storage, data_directory
+from .transcription import Job, routes
 from .version import APP_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,6 +98,9 @@ def restart_command(system: str, data: Path) -> str:
         overrides["PVS_PORT"] = str(PORT)
     if os.environ.get("PVS_DATA_DIR"):
         overrides["PVS_DATA_DIR"] = str(data)
+    for key in ("VAJIN_SPEECH_ENV", "VAJIN_TRANSCRIPTION_DIR", "VAJIN_CTC_PYTHON"):
+        if os.environ.get(key):
+            overrides[key] = os.environ[key]
     if system == "Windows":
         quotes = str.maketrans({char: char * 2 for char in "'‘’‚‛"})
         commands = [f"Set-Location -LiteralPath '{str(ROOT).translate(quotes)}' -ErrorAction Stop"]
@@ -134,6 +138,7 @@ def create_app(request_shutdown=None):
     provisioners = {CHATTERBOX_ID: model, **omni_variants}
     generator = Generator(model, pending, omni_variants)
     sfx = SfxStudio(pending.path / "sfx", generator)
+    transcription = Job()
     runtime = Runtime()
     runtime_installation = installation_details()
     hardware = detect_hardware()
@@ -149,6 +154,7 @@ def create_app(request_shutdown=None):
             if variant.supported:
                 variant.start("validate")
         yield
+        transcription.cancel.set()
         sfx.shutdown()
         model.cancel.set()
         for variant in omni_variants.values():
@@ -158,6 +164,8 @@ def create_app(request_shutdown=None):
     app = FastAPI(title="Vajin – Persian AI Voice Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
 
     app.include_router(sfx_router(sfx))
+    transcript_dir = Path(os.environ.get("VAJIN_TRANSCRIPTION_DIR") or pending.path / "transcription")
+    app.include_router(routes(transcript_dir, transcription))
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -175,6 +183,10 @@ def create_app(request_shutdown=None):
             if request.headers.get("transfer-encoding") or not length.isascii() or not length.isdecimal():
                 return PlainTextResponse("A valid Content-Length is required", 411)
             limit = VOICE_LIMIT + 1024 * 1024 if request.url.path == "/api/voices" else 1024 * 1024
+            if request.url.path == "/api/v1/transcription/projects" and request.method == "POST":
+                limit = 512 * 1024**2
+            elif request.url.path.startswith("/api/v1/transcription/projects/"):
+                limit = 16 * 1024**2
             if len(length) > 10 or int(length) > limit:
                 return JSONResponse({"detail": "Request is too large."}, status_code=413)
         response = await call_next(request)
