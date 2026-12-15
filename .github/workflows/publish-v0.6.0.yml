@@ -1,0 +1,72 @@
+name: Publish Vajin v0.6.0
+on:
+  push:
+    branches: [codex/publish-v0.6.0]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6bd3325c995d540c3a814e52a5e1c3c82362571f
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and verify
+        run: |
+          cd frontend
+          npm install
+          npm run build
+          node --test tests/timecode.test.mjs
+      - name: Package release
+        run: |
+          python -c "from backend.version import APP_VERSION; assert APP_VERSION == '0.6.0'"
+          python scripts/package.py Vajin-v0.6.0.zip > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          unzip -tq Vajin-v0.6.0.zip
+      - name: Publish tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## واجین ۰٫۶٫۰ | تبدیل صوت به متن و زمان‌بندی واژه‌ها
+          
+          از این نسخه می‌توانید یک فایل صوتی فارسی یا انگلیسی را به متن تبدیل کنید. اگر متن نریشن را از قبل دارید، واجین آن را با صدا هماهنگ می‌کند و اعراب، نیم‌فاصله و نشانه‌گذاری متن اصلی را حفظ می‌کند.
+          
+          ### امکانات جدید
+          
+          - **دو روش پردازش** — تبدیل خودکار با whisper.cpp و هماهنگ‌سازی متن آماده با مدل‌های CTC فارسی و انگلیسی.
+          - **ویرایش هم‌زمان با پخش** — واژهٔ در حال پخش را دنبال کنید، در متن جست‌وجو کنید و زمان شروع و پایان را به شکل دقیقه، ثانیه و صدم ثانیه تنظیم کنید. واگرد و انجام دوباره هم در دسترس‌اند.
+          - **بازبینی و اصلاح** — بخش‌های مشکوک را بشنوید، متن اصلی و گفتار تشخیص‌داده‌شده را کنار هم ببینید و یک محدوده را دوباره پردازش کنید. اصلاح خودکار نتیجه را در نسخه‌ای جدا ذخیره می‌کند.
+          - **خروجی** — زیرنویس SRT، فایل استاندارد JSON با زمان واژه‌ها و گزارش کیفیت، و پروفایل JSON سازگار با قالب Modern Whiteboard Studio.
+          - **تاریخچهٔ مستقل** — پروژه‌ها را با صدا و متن اصلی دوباره باز کنید. حذف پروژه‌های تبدیل صوت به متن روی تاریخچهٔ گفتار یا افکت صوتی اثری ندارد.
+          
+          ### شروع کار
+          
+          فایل **Vajin-v0.6.0.zip** را از بخش Assets دریافت کنید. رابط کاربری از قبل ساخته شده است. در راه‌اندازی، بستهٔ اختیاری تبدیل صوت به متن را نصب و مدل Whisper را بین Large V3 Turbo و Large V3 انتخاب کنید. پس از دانلود اولیه، پردازش روی دستگاه و آفلاین انجام می‌شود.
+          
+          زمان واژه‌های کوتاه و برداشت‌های تکراری را با صدا بررسی کنید. اگر زمان واژه‌ای مشخص نباشد یا زمان‌ها هم‌پوشانی داشته باشند، JSON به‌صورت پیش‌نویس ذخیره می‌شود. برای خروجی نهایی وایت‌برد، متن اصلی و زمان‌بندی کامل و تأییدشده لازم است.
+          
+          ## Vajin 0.6.0 | Transcription and word alignment
+          
+          - Transcribe Persian or English recordings with whisper.cpp, or align an existing script with CTC while preserving the original text.
+          - Follow playback word by word, search, edit timings to hundredths of a second, undo edits and reprocess a selected range.
+          - Listen to flagged passages, compare the script with recognized speech and run Auto Repair on a separate copy.
+          - Export SRT subtitles or JSON with Standard and Modern Whiteboard Studio profiles. Incomplete or unapproved results remain drafts. Review timings against the recording before approval.
+          - Reopen saved audio and scripts from a dedicated history tab.
+          
+          Download **Vajin-v0.6.0.zip** under Assets. Install the optional transcription package in Setup and choose Whisper Large V3 Turbo or Large V3. Processing runs locally after the initial downloads. SHA256SUMS.txt accompanies the ZIP.
+          
+          [Changes since v0.5.0](https://github.com/mahandevix/vajin/compare/v0.5.0...v0.6.0)
+          NOTES
+          gh release create v0.6.0 Vajin-v0.6.0.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target 6bd3325c995d540c3a814e52a5e1c3c82362571f --title "Vajin v0.6.0 · Transcription & Word Alignment" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release view v0.6.0 --repo "$GITHUB_REPOSITORY" --json url,tagName,assets,targetCommitish
